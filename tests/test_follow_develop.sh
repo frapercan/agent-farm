@@ -533,6 +533,9 @@ scenario_declaration_disagrees() {
 scenario_interrupted_deploy_holds() {
   web_change; commit_develop 3600 'A web change' >/dev/null
   printf 'have %s\ntarget x\nstep checkout\n' "${BASE}" > "${W}/state/in-progress"
+  run_follower --dry-run
+  expect_contains "a dry run says a real tick would hold" "was interrupted at step checkout" "${OUT}"
+  expect_eq "and writes no hold" "" "$(file_text "${W}/state/hold")"
   run_follower
   expect_contains "an interrupted deploy is held" "was interrupted at step checkout" "$(file_text "${W}/state/hold")"
   expect_eq "nothing was touched" "" "$(file_text "${FAKE_ROOT}/systemctl.log")"
@@ -541,8 +544,8 @@ scenario_interrupted_deploy_holds() {
 scenario_lock_is_respected() {
   web_change; commit_develop 3600 'A web change' >/dev/null
   mkdir -p "${W}/state"
-  flock "${W}/state/lock" sleep 3 &
-  sleep 0.5
+  flock "${W}/state/lock" bash -c "touch '${W}/held'; sleep 5" &
+  until [[ -e "${W}/held" ]]; do sleep 0.1; done
   run_follower
   wait
   expect_contains "a second run leaves the tick to the first" "another run holds" "${OUT}"

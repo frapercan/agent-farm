@@ -390,7 +390,9 @@ if [[ -n "${APPROVE}" ]]; then
   fi
 fi
 
-if [[ -e "${STATE_DIR}/in-progress" ]] && ! dry; then
+if [[ -e "${STATE_DIR}/in-progress" ]] && dry; then
+  say "a deploy was interrupted at step $(awk '$1=="step"{print $2}' "${STATE_DIR}/in-progress") (${STATE_DIR}/in-progress); a real tick would hold for the author"
+elif [[ -e "${STATE_DIR}/in-progress" ]]; then
   # Nobody else holds the lock, so whoever wrote this is gone.
   HAVE="$(awk '$1=="have"{print $2}' "${STATE_DIR}/in-progress")"
   TARGET="$(awk '$1=="target"{print $2}' "${STATE_DIR}/in-progress")"
