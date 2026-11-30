@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Stand-in for gh: the GitHub answers the develop follower reads and writes.
+
+Pull requests of develop are files under $FAKE_ROOT/prs/<merge sha> holding
+"number<TAB>head sha<TAB>title"; check runs of a head are lines
+"name status conclusion" in $FAKE_ROOT/checks/<head sha>, all green when the
+file is absent. A declaration pull request is a branch pushed to the bare
+agent-farm origin, and merging it moves that origin's main to the branch.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ["FAKE_ROOT"])
+FARM_ORIGIN = os.environ["FAKE_FARM_ORIGIN"]
+REAL_GIT = os.environ["REAL_GIT"]
+REPO = os.environ["PROTEA_FOLLOW_REPO"]
+FARM_REPO = os.environ["PROTEA_FOLLOW_FARM_REPO"]
+
+args = sys.argv[1:]
+with (ROOT / "gh.log").open("a") as log:
+    log.write(" ".join(args) + "\n")
+
+
+def option(name: str) -> str | None:
+    return args[args.index(name) + 1] if name in args else None
+
+
+def git(*command: str) -> str:
+    return subprocess.run([REAL_GIT, *command], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def required(names: list[str]) -> dict:
+    return {"protection": {"required_status_checks": {
+        "checks": [{"context": n, "app_id": 15368} for n in names],
+        "contexts": names,
+    }}}
+
+
+def check_runs(sha: str, defaults: list[str]) -> dict:
+    spec = ROOT / "checks" / sha
+    lines = spec.read_text().splitlines() if spec.exists() else [f"{n} completed success" for n in defaults]
+    runs = []
+    for number, line in enumerate(lines, start=1):
+        name, status, conclusion = line.split()
+        runs.append({"id": number, "name": name, "status": status,
+                     "conclusion": None if conclusion == "none" else conclusion, "app": {"id": 15368}})
+    return {"total_count": len(runs), "check_runs": runs}
+
+
+def emit(document: object) -> None:
+    jq = option("--jq")
+    if jq is None:
+        print(json.dumps(document))
+        return
+    value = document
+    for part in [p for p in jq.lstrip(".").replace("[0]", ".0").split(".") if p]:
+        value = value[int(part)] if part.isdigit() else value[part]
+    print(value)
+
+
+if args[:2] == ["auth", "status"]:
+    sys.exit(0)
+
+if args[0] == "api":
+    path = [a for a in args[1:] if not a.startswith("--")][0]
+    if path == f"repos/{REPO}/branches/develop":
+        emit(required(["lint", "test"]))
+    elif path == f"repos/{FARM_REPO}/branches/main":
+        emit(required(["scan", "audit"]))
+    elif path.startswith(f"repos/{REPO}/commits/") and path.endswith("/pulls"):
+        sha = path.split("/")[-2]
+        record = ROOT / "prs" / sha
+        if not record.exists():
+            emit([])
+        else:
+            number, head, title = record.read_text().rstrip("\n").split("\t")
+            emit([{"number": int(number), "title": title, "base": {"ref": "develop"},
+                   "merged_at": "2026-11-30T00:00:00Z", "merge_commit_sha": sha, "head": {"sha": head}}])
+    elif "/check-runs" in path:
+        sha = path.split("/commits/")[1].split("/")[0]
+        if path.startswith(f"repos/{FARM_REPO}/"):
+            failing = (ROOT / "farm-checks-fail").exists()
+            emit(check_runs(sha, ["scan", "audit"]) if not failing else
+                 {"check_runs": [{"id": 1, "name": "scan", "status": "completed", "conclusion": "failure",
+                                  "app": {"id": 15368}}]})
+        else:
+            emit(check_runs(sha, ["lint", "test"]))
+    else:
+        print(f"gh stand-in: unknown api path {path}", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+
+if args[0] == "pr":
+    created = ROOT / "pr-created"
+    merged = ROOT / "pr-merged"
+    if args[1] == "list":
+        print("")
+    elif args[1] == "create":
+        branch = option("--head")
+        created.write_text(branch or "")
+        (ROOT / "pr-body.md").write_text(Path(option("--body-file") or "/dev/null").read_text())
+        (ROOT / "pr-title").write_text(option("--title") or "")
+        print(f"https://github.com/{FARM_REPO}/pull/101")
+    elif args[1] == "view":
+        fields = option("--json")
+        if fields == "headRefOid":
+            emit({"headRefOid": git("-C", FARM_ORIGIN, "rev-parse", f"refs/heads/{created.read_text()}")})
+        elif fields == "state":
+            emit({"state": "MERGED" if merged.exists() else "OPEN"})
+    elif args[1] == "merge":
+        if (ROOT / "merge-fails").exists():
+            print("gh stand-in: merge refused", file=sys.stderr)
+            sys.exit(1)
+        head = git("-C", FARM_ORIGIN, "rev-parse", f"refs/heads/{created.read_text()}")
+        git("-C", FARM_ORIGIN, "update-ref", "refs/heads/main", head)
+        merged.write_text(head)
+    sys.exit(0)
+
+print(f"gh stand-in: unexpected {' '.join(args)}", file=sys.stderr)
+sys.exit(1)

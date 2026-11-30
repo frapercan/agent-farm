@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stand-in for `rsync [OPTIONS] FILE... HOST:DIRECTORY/`: copies the files into
+# DIRECTORY on this machine, so a test reads what the desktop would receive.
+printf '%s\n' "$*" >> "${FAKE_ROOT}/rsync.log"
+files=()
+for arg in "$@"; do [[ "${arg}" == -* ]] || files+=("${arg}"); done
+destination="${files[-1]#*:}"
+unset 'files[-1]'
+mkdir -p "${destination}"
+cp -p "${files[@]}" "${destination}"
