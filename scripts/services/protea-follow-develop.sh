@@ -432,7 +432,13 @@ if dry && [[ -n "${APPROVE}" ]]; then
   APPROVED="${APPROVE}"
 elif [[ -s "${STATE_DIR}/approved" ]]; then
   read -r approved_have approved_target _ < "${STATE_DIR}/approved"
-  if [[ "${approved_have}" == "${HAVE}" ]]; then
+  if [[ -e "${STATE_DIR}/blocked/${approved_target}" ]]; then
+    # Belt and braces for an approval written before the block below dropped it:
+    # one naming a blocked target is spent, and honouring it would pin the hop to
+    # a commit that cannot run, for ever.
+    rm -f "${STATE_DIR}/approved"
+    say "the approval named ${approved_target:0:12}, which is blocked; it is spent and dropped"
+  elif [[ "${approved_have}" == "${HAVE}" ]]; then
     APPROVED="${approved_target}"
   else
     say "the approval on file was given at ${approved_have:0:12}, not at the deployed ${HAVE:0:12}; ignoring it"
@@ -853,6 +859,15 @@ rollback() {
   got="$(start_workers_on "${HAVE}")" || problem="${problem:+${problem}; }$(paste -sd';' - <<<"${got}")"
   restart_watchdog
   printf '%s %s\n' "$(date -Is)" "${reason}" > "${STATE_DIR}/blocked/${TARGET}"
+  # An approval names ONE hop. Once its target is blocked that hop will never
+  # run, and an approval left on file pins every later tick to the blocked sha
+  # instead of the tip: the instance then refuses for ever, reporting only that
+  # the commit failed before, with nothing saying the approval is why. Measured
+  # here on 2026-11-30: a rollback at 11:58 left the 11:10 approval on file and
+  # every tick until 13:35 refused a tip that had moved on fifteen commits.
+  [[ ! -s "${STATE_DIR}/approved" ]] \
+    || [[ "$(awk '{print $2}' "${STATE_DIR}/approved")" != "${TARGET}" ]] \
+    || { rm -f "${STATE_DIR}/approved"; log "the approval of ${TARGET:0:12} is dropped with the block"; }
   clear_progress
   if [[ -n "${problem}" ]]; then
     hold "rolled ${TARGET:0:12} back after: ${reason}. But: ${problem}"
