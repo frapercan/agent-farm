@@ -2964,6 +2964,16 @@
 # Checked before this line moved: the API and the door answer on
 #   0e1d79618d73, and alembic current equals head c6e2d4667a5e.
 #
+# 2026-11-30 13:52 CET, the develop follower: 0e1d79618d73 -> 5878972c508e.
+# Pull requests: #1346 #1349 #1345 #1343 #1350 #1344 #1351 #1348 #1353
+#   #1356 #1354 #1352 #1358 #1361 #1360.
+# Migrations applied: d45e334696f4 902c4837709b; catalog dump
+#   catalog-20261130T124733Z-0e1d79618d73-5878972c508e.dump, sha256
+#   b45f4acb5ce6b2dee57b40f2d48a9e50ea46cab33beb3698e54d2706aefbf941.
+# Siblings moved: cafaeval-protea 203af0a2 -> 8eaff9bf.
+# Checked before this line moved: the API and the door answer on
+#   5878972c508e, and alembic current equals head 902c4837709b.
+#
 # ---------------------------------------------------------------------------
-coordinator 0e1d79618d739f892c3b2434c00a1719c70f9d60
-schema-applied 0e1d79618d739f892c3b2434c00a1719c70f9d60
+coordinator 5878972c508e17920d6dbd4b03c4b918d672ab7a
+schema-applied 5878972c508e17920d6dbd4b03c4b918d672ab7a
