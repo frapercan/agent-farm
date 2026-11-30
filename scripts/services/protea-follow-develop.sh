@@ -741,11 +741,37 @@ start_units() { (( $# == 0 )) || systemctl --user start "$@"; }
 restart_watchdog() { (( WATCHDOG_WAS_ACTIVE == 0 )) || systemctl --user start "${WATCHDOG_TIMER}" || true; }
 intake_units() { printf '%s\n' "${API_UNIT}"; (( DOOR_WAS_ACTIVE == 0 )) || printf '%s\n' "${DOOR_UNIT}"; }
 
+#: A worker unit that is not a queue consumer, and the line its own process
+#: writes instead. The reaper is a periodic task, not a consumer: it has never
+#: written a consumer start line (zero in 30 days), so demanding one held a
+#: sound deploy. Its witness is its own line -- proof the process really ran --
+#: together with the guard's, which names the tree it was about to import. The
+#: guard's line alone would be unsound: the guard runs before exec, so it
+#: outlives a process that died right after it.
+declare -A NON_CONSUMER_START_LINE=(
+  ["protea-worker@reaper.service"]="StaleJobReaper started."
+)
+
 # worker_start_line UNIT SINCE_EPOCH: the revision the worker stamped on its
-# own start line, the only witness of what that process imported.
+# own start line, the only witness of what that process imported. For a unit in
+# NON_CONSUMER_START_LINE, the pair of its own line and the guard's says the
+# same thing. The journal is read once and matched in the shell: a pipe into
+# ``grep -q`` would report 141 under pipefail when it DID match.
 worker_start_revision() {
-  journalctl --user -u "$1" --since "@$2" -o cat --no-pager 2>/dev/null \
-    | command grep -ao 'Worker started\. queue=[^ "]* revision=[0-9a-f]*' | tail -1 | sed 's/.* revision=//'
+  local unit="$1" since="$2" lines rev="" marker
+  lines="$(journalctl --user -u "${unit}" --since "@${since}" -o cat --no-pager 2>/dev/null || true)"
+  rev="$(command grep -ao 'Worker started\. queue=[^ "]* revision=[0-9a-f]*' <<< "${lines}" \
+         | tail -1 | sed 's/.* revision=//' || true)"
+  marker="${NON_CONSUMER_START_LINE[${unit}]:-}"
+  if [[ -z "${rev}" && -n "${marker}" && "${lines}" == *"${marker}"* ]]; then
+    rev="$(command grep -ao 'deploy tree is at [0-9a-f]*' <<< "${lines}" | tail -1 | sed 's/.* at //' || true)"
+    # The guard abbreviates to 12 characters and the caller compares whole
+    # shas, so a short witness would read as "came back on another revision"
+    # and the unit would be stopped. Resolve it in the tree it names.
+    [[ -z "${rev}" ]] \
+      || rev="$(git -C "${TREE}" rev-parse --verify --quiet "${rev}^{commit}" 2>/dev/null || printf '%s' "${rev}")"
+  fi
+  printf '%s\n' "${rev}"
 }
 
 # start_workers_on SHA: start the recorded workers and prove each one imported SHA.
