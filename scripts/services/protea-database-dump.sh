@@ -63,20 +63,27 @@ list_dump() {
 # verify_dump FILE
 # Prints the number of entries in the dump's table of contents. Returns
 # non-zero, saying why, when the listing does not show what a dump must hold.
+#
+# Every check reads the listing from a here-string, never through a pipe.
+# ``grep -q`` stops at its first match, so a pipe's writer is left with the
+# rest of a 42 KB listing and dies of SIGPIPE; under ``set -o pipefail``, which
+# both callers set, that exit 141 reads as "not found" and a sound dump is
+# rejected. It fired on whichever table matched earliest, so it looked random:
+# 21 of 30 runs on this machine.
 verify_dump() {
   local file="$1" listing table entries
   listing="$(list_dump "${file}")" || { say "pg_restore cannot list ${file}"; return 1; }
-  entries="$(printf '%s\n' "${listing}" | command grep -cE '^[0-9]+;' || true)"
-  if ! printf '%s\n' "${listing}" | command grep -qE "^[0-9]+; [0-9]+ [0-9]+ TABLE DATA public ${DUMP_SENTINEL_TABLE} "; then
+  entries="$(command grep -cE '^[0-9]+;' <<< "${listing}" || true)"
+  if ! command grep -qE "^[0-9]+; [0-9]+ [0-9]+ TABLE DATA public ${DUMP_SENTINEL_TABLE} " <<< "${listing}"; then
     say "${file} carries no data for ${DUMP_SENTINEL_TABLE}; it is not a dump of this database"
     return 1
   fi
   for table in "${DUMP_EXCLUDED_DATA[@]}"; do
-    if ! printf '%s\n' "${listing}" | command grep -qE "^[0-9]+; [0-9]+ [0-9]+ TABLE public ${table} "; then
+    if ! command grep -qE "^[0-9]+; [0-9]+ [0-9]+ TABLE public ${table} " <<< "${listing}"; then
       say "${file} lacks the schema of ${table}"
       return 1
     fi
-    if printf '%s\n' "${listing}" | command grep -qE "^[0-9]+; [0-9]+ [0-9]+ TABLE DATA public ${table} "; then
+    if command grep -qE "^[0-9]+; [0-9]+ [0-9]+ TABLE DATA public ${table} " <<< "${listing}"; then
       say "${file} carries the data of ${table}, which a dump leaves out"
       return 1
     fi
