@@ -29,7 +29,7 @@ survives, in the thesis + the signal registry + memory.
 It SUPERSEDES, for the definition of the scientific run, the June roadmaps
 (ROADMAP-THESIS-10, THESIS-FINISH and beat-lafa-1). Those carried an old window
 convention, a mixed-metric story and the pre-scale corpus. They were retired with
-`plans/archive/` on 2026-11-24 and stay in git history; their governing principles
+`plans/archive/` on 2026-11-30 in eefff2471e84 and stay in git history; their governing principles
 are inherited verbatim below.
 
 ## 0. Pre-flight (format gate, non-negotiable before wiping the box)
@@ -328,7 +328,7 @@ blend of the same signals (memory: sparse-contrastive #2, temporal datasets).
   Carry to the clean machine only raw inputs (`protea-frozen-v227`, `obo_cache`)
   and the code. Nothing derived travels.
 - `plans/`: this file is the single authoritative scientific-run spec; the superseded
-  June roadmaps were retired with `plans/archive/` (2026-11-24, kept in git history).
+  June roadmaps were retired with `plans/archive/` (2026-11-30, eefff2471e84, kept in git history).
 
 ## 8. Exit criteria (what "done" means)
 

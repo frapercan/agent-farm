@@ -11,7 +11,7 @@ Author: Francisco Miguel Perez Canales. Written 2026-07-27.
 
 Fourth and operative companion to `E2E-CANONICAL-RUN.md` (axes and principles),
 the signal registry (what each signal is worth) and the genesis state (what the new
-machine needs), both retired with `plans/archive/` on 2026-11-24 and kept in git history. Those three say what is true and what is missing. **This one
+machine needs), both retired with `plans/archive/` on 2026-11-30 in eefff2471e84 and kept in git history. Those three say what is true and what is missing. **This one
 says what we are going to run, in what order, and what each step has to answer.**
 
 ---
