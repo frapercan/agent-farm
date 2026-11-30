@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Stand-in for curl: the API, the door and the public site of the laptop.
+
+/health answers with the revision the API "loaded" when the systemctl
+stand-in started it, the declaration agent-farm origin/main names, and the
+revision the docs stand-in stamped, exactly the fields PROTEA computes.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ["FAKE_ROOT"])
+args = sys.argv[1:]
+with (ROOT / "curl.log").open("a") as log:
+    log.write(" ".join(args) + "\n")
+
+method, data, out, write, fail, url, config = "GET", None, None, None, False, None, ""
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg in ("-m", "--max-time", "-H", "--header"):
+        i += 2
+        continue
+    if arg == "-X":
+        method = args[i + 1]
+    elif arg in ("--data", "-d"):
+        data = args[i + 1]
+    elif arg == "-o":
+        out = args[i + 1]
+    elif arg == "-w":
+        write = args[i + 1]
+    elif arg == "--config":
+        config = sys.stdin.read() if args[i + 1] == "-" else ""
+    elif arg.startswith("-"):
+        fail = fail or (not arg.startswith("--") and "f" in arg)
+        i += 1
+        continue
+    else:
+        url = arg
+        i += 1
+        continue
+    i += 2
+
+
+def read(name: str) -> str | None:
+    path = ROOT / name
+    return path.read_text().strip() if path.exists() else None
+
+
+def active(unit: str) -> bool:
+    return read(f"units/{unit}") == "active"
+
+
+def declared() -> str | None:
+    text = subprocess.run([os.environ["REAL_GIT"], "-C", os.environ["FAKE_FARM"], "show",
+                           "origin/main:plans/DECLARED-REVISION.txt"], capture_output=True, text=True).stdout
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "coordinator":
+            return parts[1]
+    return None
+
+
+def health(code: str | None) -> dict:
+    decl, docs = declared(), read("docs-revision")
+    return {"status": "ok", "code_revision": code, "declared_revision": decl,
+            "revision_matches_declaration": None if decl is None else code == decl,
+            "docs_revision": docs, "docs_match_code": None if docs is None else docs == code}
+
+
+api, door, public = os.environ["FAKE_API_URL"], os.environ["FAKE_DOOR_URL"], os.environ["FAKE_PUBLIC_URL"]
+status, body = 404, {"detail": "not found"}
+if url == f"{api}/health" or url == f"{api}/health/ready":
+    if not active(os.environ["FAKE_API_UNIT"]):
+        sys.exit(7)
+    status, body = 200, health(read("api-revision")) if url.endswith("/health") else {"status": "ready"}
+elif url == f"{door}/health":
+    if not active(os.environ["FAKE_DOOR_UNIT"]):
+        sys.exit(7)
+    status, body = 200, health(read("door-revision"))
+elif url == f"{api}/v1/jobs" and method == "POST":
+    if "X-Api-Key:" not in config:
+        status, body = 401, {"detail": "no key"}
+    else:
+        (ROOT / "ping-posted").write_text(data or "")
+        status, body = 200, {"id": "job-1", "status": "queued"}
+elif url == f"{api}/v1/jobs/job-1":
+    status, body = 200, {"id": "job-1", "status": os.environ.get("FAKE_PING_STATUS", "SUCCEEDED")}
+elif url == public:
+    status, body = int(read("public-code") or 200), "<html></html>"
+
+if fail and status >= 400:
+    sys.exit(22)
+if out != "/dev/null":
+    sys.stdout.write(body if isinstance(body, str) else json.dumps(body))
+if write == "%{http_code}":
+    sys.stdout.write(str(status))

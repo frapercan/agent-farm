@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Stand-in for `pg_restore --list FILE`: lists the table of contents a dump
+# made with the recorded pg_dump arguments would have. A table left out with
+# --exclude-table-data-and-children keeps its TABLE line and loses its data.
+[[ "$1" == --list ]] || exit 1
+dump="$2"
+head -c 5 "${dump}" | grep -q PGDMP || { echo "pg_restore: error: not a dump" >&2; exit 1; }
+printf ';\n; Archive created by the stand-in\n;\n'
+n=3000
+for table in alembic_version job sequence_embedding go_prediction protein_go_annotation prediction_score; do
+  n=$((n + 1)); printf '%s; 1259 %s TABLE public %s protea\n' "${n}" "${n}" "${table}"
+done
+for table in alembic_version job sequence_embedding go_prediction protein_go_annotation prediction_score; do
+  n=$((n + 1))
+  if grep -q -- "--exclude-table-data-and-children=public.${table}" "${dump}" && [[ ! -e "${FAKE_ROOT}/restore-shows-excluded-data" ]]; then
+    continue
+  fi
+  printf '%s; 0 %s TABLE DATA public %s protea\n' "${n}" "${n}" "${table}"
+done

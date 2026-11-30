@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Stand-in for `ssh [-o OPTION]... HOST COMMAND`: runs COMMAND here.
+printf '%s\n' "$*" >> "${FAKE_ROOT}/ssh.log"
+while [[ "$1" == -o ]]; do shift 2; done
+shift
+bash -c "$*"

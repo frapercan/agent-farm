@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stand-in for git that records every call and hands it to the real git, so a
+# test can prove what a run did to the repositories (a dry run: nothing).
+printf '%s\n' "$*" >> "${FAKE_ROOT}/git.log"
+exec "${REAL_GIT}" "$@"

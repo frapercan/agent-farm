@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Stand-in for `systemctl --user`. A unit is a file under $FAKE_ROOT/units that
+# holds its state. Starting a worker runs the revision guard's rule: it fails
+# unless the tree is at the coordinator agent-farm origin/main declares, and
+# on success the worker "logs" its start line with the tree's revision.
+set -uo pipefail
+log="${FAKE_ROOT}/systemctl.log"
+units="${FAKE_ROOT}/units"
+[[ "${1:-}" == --user ]] && shift
+command="${1:-}"; shift || true
+state_of() { cat "${units}/$1" 2>/dev/null || echo inactive; }
+
+start_one() {
+  local unit="$1" head declared queue revision
+  head="$("${REAL_GIT}" -C "${FAKE_TREE}" rev-parse HEAD)"
+  case "${unit}" in
+    protea-worker@*)
+      declared="$("${REAL_GIT}" -C "${FAKE_FARM}" show origin/main:plans/DECLARED-REVISION.txt 2>/dev/null \
+                  | awk '$1=="coordinator"{print $2; exit}')"
+      if [[ "${declared}" != "${head}" ]]; then
+        printf 'guard refused %s: tree %s declared %s\n' "${unit}" "${head:0:12}" "${declared:0:12}" >> "${log}"
+        echo failed > "${units}/${unit}"
+        return 1
+      fi
+      queue="${unit#protea-worker@}"; queue="${queue%.service}"
+      revision="${FAKE_WORKER_REVISION:-${head}}"
+      printf '%s\t{"message": "Worker started. queue=%s revision=%s"}\n' "$(date +%s)" "${queue}" "${revision}" \
+        >> "${FAKE_ROOT}/journal/${unit}"
+      ;;
+    "${FAKE_API_UNIT}")
+      # api-stuck names a commit on which the API comes up answering for no revision.
+      if [[ "$(cat "${FAKE_ROOT}/api-stuck" 2>/dev/null)" == "${head}" ]]; then
+        echo "stuck" > "${FAKE_ROOT}/api-revision"
+      else
+        echo "${head}" > "${FAKE_ROOT}/api-revision"
+      fi ;;
+    "${FAKE_DOOR_UNIT}")
+      echo "${head}" > "${FAKE_ROOT}/door-revision" ;;
+  esac
+  echo active > "${units}/${unit}"
+}
+
+case "${command}" in
+  is-active)
+    state="$(state_of "$1")"; echo "${state}"; [[ "${state}" == active ]] ;;
+  list-units)
+    pattern=""
+    for arg in "$@"; do [[ "${arg}" == -* ]] || pattern="${arg}"; done
+    for file in "${units}"/*; do
+      [[ -e "${file}" ]] || continue
+      unit="$(basename "${file}")"; state="$(cat "${file}")"
+      [[ "${state}" == active || "${state}" == activating ]] || continue
+      # shellcheck disable=SC2053  # the pattern is a glob on purpose
+      [[ "${unit}" == ${pattern} ]] && printf '%s loaded %s running stand-in\n' "${unit}" "${state}"
+    done
+    exit 0 ;;
+  stop)
+    printf 'stop %s\n' "$*" >> "${log}"
+    for unit in "$@"; do echo inactive > "${units}/${unit}"; done ;;
+  start|restart)
+    printf '%s %s\n' "${command}" "$*" >> "${log}"
+    status=0
+    for unit in "$@"; do start_one "${unit}" || status=1; done
+    exit "${status}" ;;
+  *) printf 'unexpected %s %s\n' "${command}" "$*" >> "${log}"; exit 1 ;;
+esac

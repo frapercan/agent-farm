@@ -1,0 +1,23 @@
+[Unit]
+Description=Follow PROTEA develop on the public instance (one tick)
+Documentation=https://github.com/frapercan/agent-farm/blob/main/scripts/services/README-follow-develop.md
+
+[Service]
+Type=oneshot
+# The script decides for itself whether to act. Every verdict it can reach,
+# a deferral, a stop for the author, a refusal, a hold, exits 0 and is written
+# to the state file and the deploy log. A non-zero exit means it could not run
+# at all (exit 2: a setting or a tool is missing), and that should show in
+# `systemctl --user --failed` rather than be retried blind.
+ExecStart=/bin/bash %h/.local/lib/protea/protea-follow-develop.sh
+# A oneshot unit has no start timeout by default. A deploy takes minutes: the
+# catalog dump, the frontend build and the wait for the declaration to merge
+# (twenty minutes at most) are the long parts. Ninety minutes bounds a tick
+# that hangs; a deploy cut by it leaves its in-progress file behind, and the
+# next tick holds for the author instead of guessing what was left down.
+TimeoutStartSec=90min
+# The deploy builds the frontend and the docs on the machine that serves the
+# site, so it yields to the site.
+Nice=5
+StandardOutput=journal
+StandardError=journal

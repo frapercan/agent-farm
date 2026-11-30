@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for `journalctl --user -u UNIT --since @EPOCH -o cat`: prints the
+# lines of $FAKE_ROOT/journal/UNIT stamped at or after EPOCH.
+unit=""; since=0
+while (( $# > 0 )); do
+  case "$1" in
+    -u) unit="$2"; shift ;;
+    --since) since="${2#@}"; shift ;;
+  esac
+  shift
+done
+[[ -r "${FAKE_ROOT}/journal/${unit}" ]] || exit 0
+awk -F'\t' -v t="${since}" '$1 >= t {print $2}' "${FAKE_ROOT}/journal/${unit}"

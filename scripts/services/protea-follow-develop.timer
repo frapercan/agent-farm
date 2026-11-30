@@ -1,0 +1,16 @@
+[Unit]
+Description=Tick the PROTEA develop follower every five minutes
+
+[Timer]
+# On the calendar rather than relative to the last run, for the reason the
+# watchdog's timer on the same machine records: a relative timer whose boot
+# offset has already passed can sit installed and never fire. Minutes 2, 7,
+# 12 and so on keep the ticks off minutes 0, 15, 30 and 45, when the
+# watchdog runs; the follower pauses it during a deploy anyway.
+OnCalendar=*:02/5
+AccuracySec=30s
+# A tick is a poll, so a tick missed while the laptop slept is not owed.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -184,3 +184,5 @@ but not yet implemented; its rationale lives in `docs/decisions/` and its plan i
   the system manually)
 - `agents/_template.yaml`: copy this to add a new agent type
 - `docs/token-savings.md`: cost analysis and the levers that keep the system cheap
+- `scripts/services/README-follow-develop.md`: the laptop's public PROTEA
+  instance following `develop` after every merge, and its runbook
