@@ -3218,6 +3218,21 @@
 # Checked before this line moved: the API and the door answer on
 #   19fc7e1728bd, and alembic current equals head c92e6c7507f4.
 #
+# 2026-12-05 14:03 CET, the develop follower: 19fc7e1728bd -> e8b7bd244f56.
+# Pull requests: #1399.
+# Migrations applied: 505c5f2ea47b; catalog dump
+#   catalog-20261205T125733Z-19fc7e1728bd-e8b7bd244f56.dump, sha256
+#   bad203cf933977dc45339042f0a6b7d339ccc61f8b2b897f089b97a2597071e1.
+# Siblings moved: none.
+# Stops approved by the author: migration 505c5f2ea47b line 92:
+#   op.get_context can leave the single transaction (autocommit_block), and
+#   then a failure would no longer roll everything back; migration
+#   505c5f2ea47b line 95: bind.execute runs SQL the audit cannot read;
+#   migration 505c5f2ea47b line 98: bind.execute runs SQL the audit cannot
+#   read.
+# Checked before this line moved: the API and the door answer on
+#   e8b7bd244f56, and alembic current equals head 505c5f2ea47b.
+#
 # ---------------------------------------------------------------------------
-coordinator 19fc7e1728bd8e7b507b50725197d24a9806eb0d
-schema-applied 19fc7e1728bd8e7b507b50725197d24a9806eb0d
+coordinator e8b7bd244f569b7968f243416964788914066a01
+schema-applied e8b7bd244f569b7968f243416964788914066a01
