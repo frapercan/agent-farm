@@ -3233,6 +3233,13 @@
 # Checked before this line moved: the API and the door answer on
 #   e8b7bd244f56, and alembic current equals head 505c5f2ea47b.
 #
+# 2026-12-06 14:07 CET, the develop follower: e8b7bd244f56 -> 63529a516ec7.
+# Pull requests: #1406.
+# Migrations applied: none.
+# Siblings moved: protea-method 4d47a66e -> f29816af.
+# Checked before this line moved: the API and the door answer on
+#   63529a516ec7, and alembic current equals head 505c5f2ea47b.
+#
 # ---------------------------------------------------------------------------
-coordinator e8b7bd244f569b7968f243416964788914066a01
-schema-applied e8b7bd244f569b7968f243416964788914066a01
+coordinator 63529a516ec7c0558cdca45388b574c4abe2a07f
+schema-applied 63529a516ec7c0558cdca45388b574c4abe2a07f
