@@ -348,6 +348,8 @@ a check that cannot run is a refusal. In order:
 | a batch in flight on any running worker of the slot, its log moved within 1500 s | defers a tick; past that the silence is a stall and the sync goes ahead |
 | a job in flight on any running worker of the slot, dispatched less than 6 h ago | defers a tick; only past 6 h is it a stall |
 | an install fails, or leaves a sibling wrong, in any environment | workers stay **down** |
+| a package installed from git that the declared commit's lock does not name | uninstalled after the installs, in every environment; one still installed, or an uninstall that fails, leaves the workers **down** |
+| `pip check` (`uv pip check` without pip) finds a problem it did not find before the sync | workers stay **down**; a problem it found before is only reported |
 | torch changes in any environment, the card's environment loses CUDA, or the operation does not import | workers stay **down** |
 | a worker comes back on a revision other than the declared one | that worker is stopped, and the state says `failed start-revision` |
 | a worker writes no start line within 240 s | reported in the state as `no-start-line` |
@@ -383,6 +385,17 @@ distinct environment is checked against the lockfile and synced, with its own
 `pip` when it has one and with `uv pip` when it does not. The node's Python 3.12
 environment was made with uv and has no pip. torch must read the same in every
 environment before and after, and the card's environment must keep CUDA.
+
+Each environment then holds what the lockfile holds: a distribution installed
+from git, by its `direct_url.json`, that the lockfile names nowhere is
+uninstalled after the installs. Such a package is drift like a sibling at the
+wrong commit, so a node that still has one syncs at the next tick even when the
+declaration has not moved. A package from an index is never removed, because
+the sync runs no resolver. `pip check` runs in every environment before the
+sync changes anything and again after it; only a problem the second run alone
+finds keeps the workers down. A problem both runs find was there before, and
+the sync cannot mend it, so it is reported in the journal: on 2026-12-11 the
+Python 3.14 environment had one, `esm 3.2.1.post1 requires torchtext`.
 
 A unit that starts is not a worker on the new revision. Each worker stamps the
 revision it imported on its own `Worker started. queue=... revision=...` line.
