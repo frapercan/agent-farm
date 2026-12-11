@@ -63,9 +63,12 @@ def test_every_git_sibling_is_listed_moved_or_not(tmp_path):
     assert not [line for line in lines if line.startswith("stop")]
 
 
+NOT_FROM_GIT = "in poetry.lock, and it does not come from git"
+
+
 def test_a_package_from_pypi_moving_stops(tmp_path):
     lines = diff(tmp_path, [{"name": "torch", "version": "2.11.0"}], [{"name": "torch", "version": "2.12.0"}])
-    assert lines == ["stop\ttorch\tmoves 2.11.0 -> 2.12.0"]
+    assert lines == [f"stop\ttorch\tmoves 2.11.0 -> 2.12.0 {NOT_FROM_GIT}"]
 
 
 def test_a_package_entering_leaving_or_changing_files_stops(tmp_path):
@@ -74,14 +77,36 @@ def test_a_package_entering_leaving_or_changing_files_stops(tmp_path):
         [{"name": "numpy"}, {"name": "scipy", "hash": "sha256:1"}],
         [{"name": "pandas"}, {"name": "scipy", "hash": "sha256:2"}],
     )
-    assert "stop\tnumpy\tleaves the lock (was 1.0)" in lines
-    assert "stop\tpandas\tenters the lock at 1.0" in lines
-    assert "stop\tscipy\tkeeps 1.0 but its files changed" in lines
+    assert f"stop\tnumpy\tleaves the lock (was 1.0) {NOT_FROM_GIT}" in lines
+    assert f"stop\tpandas\tenters the lock at 1.0 {NOT_FROM_GIT}" in lines
+    assert f"stop\tscipy\tkeeps 1.0 but its files changed {NOT_FROM_GIT}" in lines
 
 
 def test_a_sibling_pinned_to_a_branch_stops(tmp_path):
     lines = diff(tmp_path, [{"name": "protea-method", "commit": SHA_A}], [{"name": "protea-method", "commit": "main"}])
-    assert lines == ["stop\tprotea-method\tthe lock pins no 40 character commit"]
+    assert lines == ["stop\tprotea-method\thas no 40 character commit in poetry.lock"]
+
+
+def test_a_git_package_leaving_the_lock_stops_and_says_it_came_from_git(tmp_path):
+    lines = diff(
+        tmp_path,
+        [{"name": "protea-runners", "commit": SHA_A}, {"name": "protea-method", "commit": SHA_A}],
+        [{"name": "protea-method", "commit": SHA_A}],
+    )
+    assert "stop\tprotea-runners\tleaves poetry.lock; it came from git, so the deploy uninstalls it" in lines
+    staying = f"sibling\tprotea-method\t{SHA_A}\t{SHA_A}\thttps://x/protea-method.git"
+    assert staying in lines, "the sibling staying is listed"
+    assert not [line for line in lines if "does not come from git" in line]
+
+
+def test_only_a_package_that_is_not_from_git_is_said_not_to_come_from_it(tmp_path):
+    lines = diff(
+        tmp_path,
+        [{"name": "protea-sources", "version": "0.2.0"}, {"name": "protea-backends", "commit": SHA_A}],
+        [{"name": "protea-sources", "commit": SHA_B}, {"name": "protea-backends", "version": "0.1.0"}],
+    )
+    assert "stop\tprotea-sources\tchanges from pypi to git in poetry.lock" in lines
+    assert f"stop\tprotea-backends\tmoves 1.0 -> 0.1.0 {NOT_FROM_GIT}" in lines
 
 
 def test_the_installed_commit_is_read_from_direct_url(tmp_path):
@@ -93,6 +118,70 @@ def test_the_installed_commit_is_read_from_direct_url(tmp_path):
     other.mkdir()
     (other / "direct_url.json").write_text(json.dumps({"url": "file:///x", "dir_info": {}}))
     assert checks.installed_from_git(tmp_path) == [f"protea-method\t{SHA_A}"]
+
+
+def dist_info(site: Path, name: str, commit: str | None = None, url: str | None = "https://x/repo.git") -> None:
+    """A distribution in SITE, installed from git at COMMIT, or from an index when COMMIT is None."""
+    info = site / f"{name.replace('-', '_')}-1.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n\n")
+    if commit is not None:
+        direct = {"vcs_info": {"vcs": "git", "commit_id": commit}} | ({"url": url} if url else {})
+        (info / "direct_url.json").write_text(json.dumps(direct))
+
+
+def test_left_the_lock_lists_what_git_installed_and_the_lock_names_nowhere(tmp_path):
+    site = tmp_path / "site-packages"
+    dist_info(site, "protea-runners", SHA_A, "https://x/protea-runners.git")
+    dist_info(site, "protea-method", SHA_B)
+    dist_info(site, "protea_contracts", SHA_A)
+    dist_info(site, "protea-sources", SHA_B, url=None)
+    dist_info(site, "esm")
+    editable = site / "protea-0.1.0.dist-info"
+    editable.mkdir()
+    (editable / "direct_url.json").write_text(json.dumps({"url": "file:///tree", "dir_info": {"editable": True}}))
+    (tmp_path / "poetry.lock").write_text(lock([
+        {"name": "protea-method", "commit": SHA_A},
+        {"name": "protea-contracts", "version": "1.8.0"},
+        {"name": "numpy"},
+    ]))
+    lines = checks.left_the_lock(site, tmp_path / "poetry.lock")
+    assert lines == [f"protea-runners\t{SHA_A}\thttps://x/protea-runners.git"], (
+        "a sibling staying at another commit, a name the lock spells differently or names from an index, "
+        "a record no rollback could reinstall, a package from an index and the project's own editable "
+        "install all stay"
+    )
+    assert f"protea-sources\t{SHA_B}" in checks.installed_from_git(site), "installed still reads a record without a URL"
+
+
+def test_left_the_lock_answers_on_the_command_line(tmp_path, capsys):
+    site = tmp_path / "site-packages"
+    dist_info(site, "protea-runners", SHA_A, "https://x/protea-runners.git")
+    (tmp_path / "poetry.lock").write_text(lock([{"name": "numpy"}]))
+    assert checks.main(["left-the-lock", str(site), str(tmp_path / "poetry.lock")]) == 0
+    assert capsys.readouterr().out == f"protea-runners\t{SHA_A}\thttps://x/protea-runners.git\n"
+    assert checks.main(["left-the-lock", str(tmp_path / "absent"), str(tmp_path / "poetry.lock")]) == 2
+    assert capsys.readouterr().out.startswith("error\t")
+
+
+ESM = "esm 3.2.1.post1 requires torchtext, which is not installed."
+RUNNERS = "protea-runners 0.0.1 requires wandb, which is not installed."
+METHOD = "protea-method 0.4.0 has requirement protea-contracts>=2, but you have protea-contracts 1.8.0."
+
+
+def test_pip_check_separates_what_a_change_broke_from_what_was_broken_before():
+    before = f"{ESM}\n{RUNNERS}\n"
+    after = f"{METHOD}\n{ESM}\n"
+    assert checks.compare_pip_checks(before, after) == [f"new\t{METHOD}", f"kept\t{ESM}", f"gone\t{RUNNERS}"]
+
+
+def test_pip_check_with_nothing_broken_names_no_problem(tmp_path, capsys):
+    assert checks.compare_pip_checks("No broken requirements found.\n", "No broken requirements found.\n") == []
+    assert checks.compare_pip_checks("", f"{ESM}\n") == [f"new\t{ESM}"]
+    (tmp_path / "before").write_text(f"{ESM}\n")
+    (tmp_path / "after").write_text("No broken requirements found.\n")
+    assert checks.main(["pip-check", str(tmp_path / "before"), str(tmp_path / "after")]) == 0
+    assert capsys.readouterr().out == f"gone\t{ESM}\n"
 
 
 # --------------------------------------------------------------------------
