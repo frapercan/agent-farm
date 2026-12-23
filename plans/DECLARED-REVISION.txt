@@ -3312,6 +3312,40 @@
 # Checked before this line moved: the API and the door answer on
 #   f80812814c83, and alembic current equals head 1fead388ab15.
 #
+# 2026-12-23 03:09 CET, the develop follower: f80812814c83 -> 6f6b01a1331f.
+# Pull requests: #1425 #1424 #1427 #1428 #1429 #1430 #1431 #1433 #1434
+#   #1435 #1436 #1432 #1437 #1438 #1439 #1441 #1444 #1448 #1445 #1446 #1447
+#   #1440 #1450 #1451 #1449 #1442 #1443 #1452 #1461 #1462 #1463 #1465 #1464
+#   #1456 #1457 #1455 #1466 #1460 #1469 #1470 #1468 #1458 #1459 #1467 #1471
+#   #1472 #1473 #1474 #1475 #1476 #1477 #1478 #1479 #1480 #1481 #1482 #1483
+#   #1486 #1485 #1484 #1487 #1488 #1490 #1491 #1492 #1493 #1494 #1495 #1496
+#   #1497 #1498 #1499 #1500 #1501 #1502 #1503 #1489.
+# Migrations applied: 6765c9d7fdef 9c3ef359ca60 fc9dbf3c9b3c a3f6c8d20e71;
+#   catalog dump catalog-20261223T020243Z-f80812814c83-6f6b01a1331f.dump,
+#   sha256 0f211d2faff673ebc708a0de434362b494f4cff2a287035e292c155a8f3ee216.
+# Siblings moved: protea-backends 287bc9da -> 5fed2e75, protea-contracts
+#   90627e78 -> 9cd4acbd, protea-method f29816af -> 1620b130, protea-sources
+#   8ea7fd1b -> 752f22bb.
+# Stops approved by the author: platformdirs leaves the lock (was 4.10.0)
+#   in poetry.lock, and it does not come from git; protea-reranker-lab leaves
+#   the lock in poetry.lock, and it does not come from git; protea-runners
+#   leaves the lock in poetry.lock, and it does not come from git; sentry-sdk
+#   leaves the lock (was 2.62.0) in poetry.lock, and it does not come from
+#   git; wandb leaves the lock (was 0.27.2) in poetry.lock, and it does not
+#   come from git; migration 6765c9d7fdef line 83: op.drop_index names a
+#   table the audit cannot read; migration 6765c9d7fdef line 81:
+#   op.get_context can leave the single transaction (autocommit_block), and
+#   then a failure would no longer roll everything back; migration
+#   fc9dbf3c9b3c line 137: op.create_index names a table the audit cannot
+#   read; migration fc9dbf3c9b3c line 217: bind.execute runs SQL the audit
+#   cannot read; migration a3f6c8d20e71 line 79: op.get_context can leave the
+#   single transaction (autocommit_block), and then a failure would no longer
+#   roll everything back; migration a3f6c8d20e71 line 80: op.execute runs SQL
+#   the audit cannot read; migration a3f6c8d20e71 line 82: a
+#   connection.execute runs SQL the audit cannot read.
+# Checked before this line moved: the API and the door answer on
+#   6f6b01a1331f, and alembic current equals head a3f6c8d20e71.
+#
 # ---------------------------------------------------------------------------
-coordinator f80812814c83bc2445aef3c48f44f05676d7fe25
-schema-applied f80812814c83bc2445aef3c48f44f05676d7fe25
+coordinator 6f6b01a1331fc8bd432150643c10b05d461e5c87
+schema-applied 6f6b01a1331fc8bd432150643c10b05d461e5c87
