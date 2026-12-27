@@ -3444,6 +3444,13 @@
 # Checked before this line moved: the API and the door answer on
 #   07d7fa760208, and alembic current equals head a3f6c8d20e71.
 #
+# 2026-12-27 18:26 CET, the develop follower: 07d7fa760208 -> 22a9bbf586bd.
+# Pull requests: #1519.
+# Migrations applied: none.
+# Siblings moved: none.
+# Checked before this line moved: the API and the door answer on
+#   22a9bbf586bd, and alembic current equals head a3f6c8d20e71.
+#
 # ---------------------------------------------------------------------------
-coordinator 07d7fa7602087704e5fa05d067a912ea052e7903
-schema-applied 07d7fa7602087704e5fa05d067a912ea052e7903
+coordinator 22a9bbf586bd0e1373a962e52ff1835186f8cd3f
+schema-applied 22a9bbf586bd0e1373a962e52ff1835186f8cd3f
