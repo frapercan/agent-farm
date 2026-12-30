@@ -62,5 +62,9 @@ case "${command}" in
     status=0
     for unit in "$@"; do start_one "${unit}" || status=1; done
     exit "${status}" ;;
+  show)
+    # No unit of these worlds sets a working directory or an environment, so
+    # the compute node's sync falls back to its configured unit and PROTEA_VENV.
+    exit 0 ;;
   *) printf 'unexpected %s %s\n' "${command}" "$*" >> "${log}"; exit 1 ;;
 esac

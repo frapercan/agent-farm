@@ -37,8 +37,10 @@ Everything else deploys alone, in this order: a catalog dump when the hop
 carries migrations; the watchdog paused; the door and the API stopped and the
 gates asked again; the workers stopped; `git checkout --detach`; each moved
 sibling reinstalled with `pip --no-deps --force-reinstall` and all of them
-verified by `direct_url.json`; `alembic upgrade head` under a `lock_timeout`,
-then current must equal head; the API and the door started and checked on
+verified by `direct_url.json`; every package installed from git that the new
+lock does not name uninstalled, and `pip check` compared before and after
+(see below); `alembic upgrade head` under a `lock_timeout`, then current must
+equal head; the API and the door started and checked on
 `/health`; `scripts/deploy-docs.sh`; `scripts/deploy-frontend.sh` when web
 files changed; the declaration pull request in agent-farm (`coordinator` and
 `schema-applied`), merged and fetched; the workers started (their guard now
@@ -47,15 +49,36 @@ worker's start revision, a ping job and the public URL verified.
 
 When something fails:
 
-- **before the declaration** (siblings, migration, health): the old tree and
-  pins come back, the schema is downgraded when its downgrade is safe, every
-  unit restarts on the old commit, and the commit is **blocked**;
+- **before the declaration** (siblings, uninstalls, `pip check`, migration,
+  health): the old tree and pins come back, each package the hop uninstalled
+  is reinstalled at the commit it was built from, the schema is downgraded
+  when its downgrade is safe, every unit restarts on the old commit, and the
+  commit is **blocked**;
 - **the declaration does not merge**: the workers stay **down** and the
   follower is **held**, because their guard would refuse them anyway;
 - **verification after the declaration**: the follower is **held**. A docs or
   frontend build that fails only keeps the previous build, and is reported;
 - **a tick that dies mid-deploy** leaves `in-progress` behind, and the next
   tick holds instead of guessing what was left down.
+
+## The environment holds what the lock holds
+
+After the siblings match the new lock, every distribution whose
+`direct_url.json` says it was installed from git, and which the lock names
+nowhere, is uninstalled: a package the hop takes out of the lock, and any
+that an earlier hop left behind. A package from an index is never removed,
+because the follower runs no resolver. Taking a package away changes what the
+API and the workers import, so such a hop waits for the jobs like a code
+change. The dry run lists each uninstall and the declaration records them.
+
+`pip check` runs before the siblings step changes anything and again after it.
+A problem only the second run finds undoes the hop. A problem both runs find
+was there before the hop, which cannot mend it without a resolver run, so it
+is reported in the deploy log and the hop goes on.
+
+A git package leaving the lock still stops the hop for the author, as every
+package leaving it does; the stop now says that it came from git and that the
+deploy uninstalls it.
 
 ## Install (the laptop session, on the author's word)
 
@@ -139,5 +162,7 @@ so. The desktop's lab worker follows by itself through `protea-node-sync`.
 `tests/test_follow_develop.sh` runs every decision above against stand-ins
 (`tests/fixtures/follow_develop/bin`) for git, gh, docker, pg_restore,
 systemctl, journalctl and curl, in throwaway repositories, with no service
-touched. `tests/test_follow_develop_checks.py` tests the helper that reads the
-lockfiles, the migrations, the check runs and the declaration.
+touched, and runs `protea-node-sync.sh` where it makes the same decisions about
+an environment. `tests/test_follow_develop_checks.py` tests the helper that
+reads the lockfiles, the installed packages, `pip check`, the migrations, the
+check runs and the declaration.

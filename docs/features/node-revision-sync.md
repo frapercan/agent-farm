@@ -57,10 +57,12 @@ working directory is the slot, named by the units the user manager has loaded
 and by the drop-in directories this node has configured. The running ones are
 stopped and started together, and the stopped ones stay stopped. Each unit's
 environment is its own `VIRTUAL_ENV`, or `PROTEA_VENV`, and each distinct
-environment is synced: with its pip, or with `uv pip` when it has none. Until
-2026-11-04 the script moved one unit and one environment. The other workers kept
-the code they had imported, under a tree that had moved, and the node's Python
-3.12 environment was synced by hand.
+environment is synced: with its pip, or with `uv pip` when it has none. Each
+environment then holds what the lock holds: a package installed from git that
+the lock names nowhere is uninstalled, and `pip check` must find no problem it
+did not find before the sync. Until 2026-11-04 the script moved one unit and
+one environment. The other workers kept the code they had imported, under a
+tree that had moved, and the node's Python 3.12 environment was synced by hand.
 
 ## It refuses rather than guesses
 
@@ -73,9 +75,11 @@ while any running worker of the slot has a job or a batch in flight, reading the
 first worker's log of each queue and every extra's: a batch until its log has
 been silent for 1500 s, a job until it is 6 h old, because a job consumer
 writes nothing between dispatch and finish and a GOA release load is silent for
-close to two hours. If an install fails or leaves a sibling wrong, if torch
-reads differently in any environment, if the card's environment loses CUDA, or
-if the operation does not import, **the workers stay down**: a silent wrong
+close to two hours. If an install or an uninstall fails, leaves a sibling
+wrong or a package the lock does not name, if `pip check` finds a problem the
+sync brought, if torch reads differently in any environment, if the card's
+environment loses CUDA, or if the operation does not import, **the workers
+stay down**: a silent wrong
 consumer is worse than no consumer. A worker that comes back on another revision,
 read from its own start line, is stopped.
 

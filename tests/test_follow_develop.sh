@@ -4,7 +4,7 @@
 # shellcheck disable=SC2329
 #
 # tests/test_follow_develop.sh: the develop follower's decisions, end to end,
-# against stand-ins.
+# against stand-ins, and the compute node's sync where it makes the same ones.
 #
 # Every scenario builds a world of its own in a temporary directory: a bare
 # PROTEA origin whose develop the test moves, a deploy tree cloned from it
@@ -23,6 +23,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${HERE}/.." && pwd)"
 FOLLOWER="${REPO_ROOT}/scripts/services/protea-follow-develop.sh"
+NODE_SYNC="${REPO_ROOT}/scripts/services/protea-node-sync.sh"
 STANDINS="${HERE}/fixtures/follow_develop/bin"
 REAL_GIT="$(command -v git)"
 ORIGINAL_PATH="${PATH}"
@@ -52,8 +53,36 @@ trap cleanup EXIT
 # --- a world --------------------------------------------------------------------------
 quiet_git() { "${REAL_GIT}" "$@" >/dev/null 2>&1; }
 
-write_lock() {  # write_lock FILE METHOD_SHA CONTRACTS_SHA NUMPY_VERSION
-  cat > "$1" <<EOF
+write_lock() {  # write_lock FILE METHOD_SHA CONTRACTS_SHA NUMPY_VERSION [RUNNERS_SHA]
+  {
+    write_packages "$@"
+    [[ -z "${5:-}" ]] || cat <<EOF
+[[package]]
+name = "protea-runners"
+version = "0.0.1"
+description = ""
+optional = false
+python-versions = ">=3.11"
+files = []
+
+[package.source]
+type = "git"
+url = "${RUNNERS_URL}"
+reference = "$5"
+resolved_reference = "$5"
+
+EOF
+    cat <<EOF
+[metadata]
+lock-version = "2.1"
+python-versions = ">=3.12"
+content-hash = "fixture"
+EOF
+  } > "$1"
+}
+
+write_packages() {  # the packages every fixture lock names
+  cat <<EOF
 # This file is a fixture in the shape of poetry.lock.
 
 [[package]]
@@ -92,10 +121,6 @@ url = "https://example.invalid/protea-method.git"
 reference = "$2"
 resolved_reference = "$2"
 
-[metadata]
-lock-version = "2.1"
-python-versions = ">=3.12"
-content-hash = "fixture"
 EOF
 }
 
@@ -122,12 +147,24 @@ def downgrade():
 EOF
 }
 
-install_sibling() {  # install_sibling NAME COMMIT
-  local dist="${1//-/_}" site="${W}/tree/.venv/lib/python3.12/site-packages"
+install_sibling() {  # install_sibling NAME COMMIT [URL], into the environment SITE names
+  local dist="${1//-/_}" site="${SITE}"
   rm -rf "${site}/${dist}"-*.dist-info
   mkdir -p "${site}/${dist}-0.0.0.dist-info"
   printf 'Metadata-Version: 2.1\nName: %s\nVersion: 0.0.0\n\n' "$1" > "${site}/${dist}-0.0.0.dist-info/METADATA"
-  printf '{"url": "x", "vcs_info": {"commit_id": "%s", "vcs": "git"}}' "$2" > "${site}/${dist}-0.0.0.dist-info/direct_url.json"
+  printf '{"url": "%s", "vcs_info": {"commit_id": "%s", "vcs": "git"}}' "${3:-x}" "$2" > "${site}/${dist}-0.0.0.dist-info/direct_url.json"
+}
+
+install_from_index() {  # install_from_index NAME: a distribution no direct_url.json ties to git
+  local info="${SITE}/${1//-/_}-1.0.dist-info"
+  mkdir -p "${info}"
+  printf 'Metadata-Version: 2.1\nName: %s\nVersion: 1.0\n\n' "$1" > "${info}/METADATA"
+}
+
+installed_commit_of() {  # installed_commit_of NAME: the commit the environment holds NAME at, or nothing
+  local info=("${SITE}/${1//-/_}"-*.dist-info)
+  [[ -e "${info[0]}" ]] || return 0
+  sed -n 's/.*"commit_id": "\([0-9a-f]*\)".*/\1/p' "${info[0]}/direct_url.json" 2>/dev/null || true
 }
 
 # commit_develop AGE_SECONDS TITLE: commit what the build clone holds and push
@@ -174,12 +211,14 @@ new_world() {
   quiet_git -C "${W}/contracts-build" push origin HEAD:main
   METHOD_ONE=1111111111111111111111111111111111111111
   METHOD_TWO=2222222222222222222222222222222222222222
+  RUNNERS_ONE=3333333333333333333333333333333333333333
+  RUNNERS_URL="https://example.invalid/protea-runners.git"
 
   # PROTEA: the deployed commit, two hours old.
   quiet_git init --bare "${W}/origin-protea.git"
   quiet_git clone "${W}/origin-protea.git" "${W}/build"
   mkdir -p "${W}/build/apps/web" "${W}/build/protea" "${W}/build/scripts" "${W}/build/docs/source"
-  printf '.venv/\n' > "${W}/build/.gitignore"
+  printf '.venv/\n__pycache__/\n' > "${W}/build/.gitignore"
   echo 'export default function Page() {}' > "${W}/build/apps/web/page.tsx"
   echo 'VALUE = 1' > "${W}/build/protea/core.py"
   echo 'services: {}' > "${W}/build/docker-compose.yml"
@@ -206,18 +245,41 @@ EOF
   # The deploy tree, detached at the deployed commit, with its environment.
   quiet_git clone "${W}/origin-protea.git" "${W}/tree"
   quiet_git -C "${W}/tree" checkout --detach "${BASE}"
-  mkdir -p "${W}/tree/.venv/bin" "${W}/tree/.venv/lib/python3.12/site-packages/torch-2.11.0+cu128.dist-info"
+  SITE="${W}/tree/.venv/lib/python3.12/site-packages"
+  mkdir -p "${W}/tree/.venv/bin" "${SITE}/torch-2.11.0+cu128.dist-info"
   install_sibling protea-method "${METHOD_ONE}"
   install_sibling protea-contracts "${CONTRACTS_ONE}"
+  # pip: install NAME @ git+URL@SHA writes the dist-info pip would; uninstall
+  # removes it; check prints each problem of pip-check-problems whose package is
+  # installed, a line "NAME<TAB>PROBLEM", or "NAME@COMMIT<TAB>PROBLEM" for a
+  # problem only that commit has.
   cat > "${W}/tree/.venv/bin/pip" <<'EOF'
 #!/usr/bin/env bash
 echo "pip $*" >> "${FAKE_ROOT}/pip.log"
-spec="${*: -1}"; name="${spec%% @ *}"; rest="${spec#* @ git+}"; sha="${rest##*@}"
+site="$(cd "$(dirname "$0")/.." && printf '%s\n' "${PWD}"/lib/python3*/site-packages)"
+case "$1" in
+  check)
+    found=0
+    while IFS=$'\t' read -r when problem; do
+      info=("${site}/$(tr - _ <<<"${when%@*}")"-*.dist-info)
+      [[ -e "${info[0]}" ]] || continue
+      [[ "${when}" != *@* ]] || command grep -q "\"${when#*@}\"" "${info[0]}/direct_url.json" 2>/dev/null || continue
+      printf '%s\n' "${problem}"; found=1
+    done < <(cat "${FAKE_ROOT}/pip-check-problems" 2>/dev/null)
+    (( found )) || echo "No broken requirements found."
+    exit "${found}" ;;
+  uninstall)
+    name="${*: -1}"
+    [[ -e "${FAKE_ROOT}/pip-fails-uninstall-${name}" ]] && exit 1
+    rm -rf "${site}/${name//-/_}"-*.dist-info
+    exit 0 ;;
+esac
+spec="${*: -1}"; name="${spec%% @ *}"; rest="${spec#* @ git+}"; url="${rest%@*}"; sha="${rest##*@}"
 [[ -e "${FAKE_ROOT}/pip-fails-${name}" ]] && exit 1
-site="$(cd "$(dirname "$0")/../lib/python3.12/site-packages" && pwd)"; dist="${name//-/_}"
+dist="${name//-/_}"
 rm -rf "${site}/${dist}"-*.dist-info; mkdir -p "${site}/${dist}-0.0.0.dist-info"
 printf 'Metadata-Version: 2.1\nName: %s\nVersion: 0.0.0\n\n' "${name}" > "${site}/${dist}-0.0.0.dist-info/METADATA"
-printf '{"url": "x", "vcs_info": {"commit_id": "%s", "vcs": "git"}}' "${sha}" > "${site}/${dist}-0.0.0.dist-info/direct_url.json"
+printf '{"url": "%s", "vcs_info": {"commit_id": "%s", "vcs": "git"}}' "${url}" "${sha}" > "${site}/${dist}-0.0.0.dist-info/direct_url.json"
 EOF
   cat > "${W}/tree/.venv/bin/alembic" <<'EOF'
 #!/usr/bin/env bash
@@ -267,6 +329,19 @@ EOF
 run_follower() {
   OUT="$(bash "${FOLLOWER}" "$@" 2>&1)"; RC=$?
   [[ -z "${FOLLOW_DEVELOP_TEST_VERBOSE:-}" ]] || printf '%s\n' "${OUT}" | sed 's/^/        > /'
+}
+# run_node_sync [NAME=VALUE...]: the compute node's sync, with this world's farm
+# clone, the deploy tree as its slot and the node's own environment.
+run_node_sync() {
+  OUT="$(env -u XDG_CONFIG_HOME PROTEA_FARM="${W}/farm" PROTEA_REPO="${W}/tree" PROTEA_VENV="${W}/node-venv" \
+           PROTEA_LOGDIR="${W}/node-logs" "$@" bash "${NODE_SYNC}" 2>&1)"; RC=$?
+  [[ -z "${FOLLOW_DEVELOP_TEST_VERBOSE:-}" ]] || printf '%s\n' "${OUT}" | sed 's/^/        > /'
+}
+declare_in_farm() {  # declare_in_farm SHA: agent-farm main declares SHA, as a merged declaration does
+  printf '# What the laptop'"'"'s workers are RUNNING.\n#\n# ---------------------------------------------------------------------------\ncoordinator %s\nschema-applied %s\n' \
+    "$1" "$1" > "${W}/farm-build/plans/DECLARED-REVISION.txt"
+  quiet_git -C "${W}/farm-build" commit -am "Declare $1"
+  quiet_git -C "${W}/farm-build" push origin HEAD:main
 }
 state() { file_text "${W}/state/state"; }
 tree_head() { "${REAL_GIT}" -C "${W}/tree" rev-parse HEAD; }
@@ -402,7 +477,123 @@ scenario_non_git_package_stops() {
   TARGET="$(commit_develop 3600 'numpy moves')"
   run_follower
   expect_contains "a package that is not from git moving stops" "stopped ${TARGET}" "$(state)"
-  expect_contains "and names it" "numpy moves 2.0.0 -> 2.1.0" "$(file_text "${W}/state/deploy.log")"
+  expect_contains "and names it" "numpy moves 2.0.0 -> 2.1.0 in poetry.lock, and it does not come from git" "$(file_text "${W}/state/deploy.log")"
+}
+
+scenario_git_package_leaving_the_lock() {
+  local first log pip
+  # The hop before: protea-runners enters the lock from git and is installed.
+  write_lock "${W}/build/poetry.lock" "${METHOD_ONE}" "${CONTRACTS_ONE}" 2.0.0 "${RUNNERS_ONE}"
+  first="$(commit_develop 3600 'protea-runners enters the lock')"
+  run_follower
+  expect_contains "a git package entering the lock deploys alone" "deployed ${first}" "$(state)"
+  expect_eq "and is installed from git" "${RUNNERS_ONE}" "$(installed_commit_of protea-runners)"
+  # This hop: it leaves the lock, protea-method moves and protea-contracts stays.
+  write_lock "${W}/build/poetry.lock" "${METHOD_TWO}" "${CONTRACTS_ONE}" 2.0.0
+  TARGET="$(commit_develop 1800 'protea-runners leaves the lock')"
+  : > "${FAKE_ROOT}/pip.log"
+  run_follower
+  log="$(file_text "${W}/state/deploy.log")"
+  expect_contains "a git package leaving the lock still stops" "stopped ${TARGET}" "$(state)"
+  expect_contains "the stop says it came from git" "protea-runners leaves poetry.lock; it came from git, so the deploy uninstalls it" "${log}"
+  expect_missing "and never that it does not" "does not come from git" "${log}"
+  expect_eq "a stopped hop touches no package" "" "$(file_text "${FAKE_ROOT}/pip.log")"
+  run_follower --approve "${TARGET}" --dry-run
+  expect_contains "the dry run names the uninstall" "pip uninstall protea-runners: installed from git at ${RUNNERS_ONE:0:12}" "${OUT}"
+  expect_contains "and the pip check around it" "a problem only the second finds rolls the hop back (it finds now: no problem)" "${OUT}"
+  expect_eq "and uninstalls nothing" "${RUNNERS_ONE}" "$(installed_commit_of protea-runners)"
+  run_follower --approve "${TARGET}" --once
+  expect_contains "approved, it deploys" "deployed ${TARGET}" "$(state)"
+  pip="$(file_text "${FAKE_ROOT}/pip.log")"
+  expect_contains "the package that left the lock was uninstalled" "pip uninstall --quiet --yes protea-runners" "${pip}"
+  expect_eq "and is gone from the environment" "" "$(installed_commit_of protea-runners)"
+  expect_eq "the sibling that moved is at the lock's commit" "${METHOD_TWO}" "$(installed_commit_of protea-method)"
+  expect_eq "the sibling that stayed is where it was" "${CONTRACTS_ONE}" "$(installed_commit_of protea-contracts)"
+  expect_missing "and was not reinstalled" "protea-contracts @" "${pip}"
+  expect_eq "pip check had the last word" "pip check" "$(tail -n 1 <<<"${pip}")"
+  expect_contains "the declaration records the uninstall" "| Uninstalled, as the lock does not name them | protea-runners ${RUNNERS_ONE:0:8} |" "$(file_text "${FAKE_ROOT}/pr-body.md")"
+}
+
+scenario_pip_check_problem_the_hop_brings_rolls_back() {
+  install_sibling protea-runners "${RUNNERS_ONE}" "${RUNNERS_URL}"
+  write_lock "${W}/build/poetry.lock" "${METHOD_TWO}" "${CONTRACTS_ONE}" 2.0.0
+  TARGET="$(commit_develop 3600 'protea-method moves to a commit with a requirement nobody installed')"
+  printf 'protea-method@%s\tprotea-method 0.0.0 requires foo, which is not installed.\n' "${METHOD_TWO}" \
+    > "${FAKE_ROOT}/pip-check-problems"
+  run_follower
+  expect_contains "a requirement the hop broke rolls it back" "rolled-back ${TARGET}" "$(state)"
+  expect_contains "and the log names it" "pip check finds what the hop broke: protea-method 0.0.0 requires foo, which is not installed" "$(file_text "${W}/state/deploy.log")"
+  expect_eq "the tree is back" "${BASE}" "$(tree_head)"
+  expect_eq "the sibling is back at its old commit" "${METHOD_ONE}" "$(installed_commit_of protea-method)"
+  expect_eq "what the hop uninstalled is back at its commit" "${RUNNERS_ONE}" "$(installed_commit_of protea-runners)"
+  expect_contains "from the repository it came from" "protea-runners @ git+${RUNNERS_URL}@${RUNNERS_ONE}" "$(file_text "${FAKE_ROOT}/pip.log")"
+  expect_file "the commit is blocked" "${W}/state/blocked/${TARGET}"
+  expect_eq "nothing is held: the rollback was clean" "" "$(file_text "${W}/state/hold")"
+}
+
+scenario_leftover_from_an_earlier_hop() {
+  local log
+  install_sibling protea-runners "${RUNNERS_ONE}" "${RUNNERS_URL}"
+  install_from_index esm
+  printf 'esm\tesm 3.2.1.post1 requires torchtext, which is not installed.\nprotea-runners\tprotea-runners 0.0.1 requires wandb, which is not installed.\n' \
+    > "${FAKE_ROOT}/pip-check-problems"
+  web_change; TARGET="$(commit_develop 3600 'A web change')"
+  printf 'RUNNING\tannotate\tprotea.jobs\t0123456789abcdef\n' > "${FAKE_ROOT}/db/jobs.tsv"
+  run_follower
+  expect_contains "an uninstall waits for the jobs, as a code change does" "deferred ${TARGET} jobs" "$(state)"
+  rm -f "${FAKE_ROOT}/db/jobs.tsv"
+  run_follower
+  log="$(file_text "${W}/state/deploy.log")"
+  expect_contains "what an earlier hop left behind leaves at the next one, with no stop" "deployed ${TARGET}" "$(state)"
+  expect_eq "it is gone from the environment" "" "$(installed_commit_of protea-runners)"
+  expect_file "a package from an index stays" "${SITE}/esm-1.0.dist-info"
+  expect_contains "the hop counts it" "git packages leaving 1" "${log}"
+  expect_contains "pip check says what the uninstall mended" "pip check no longer finds: protea-runners 0.0.1 requires wandb, which is not installed" "${log}"
+  expect_contains "and reports what was broken before without undoing the hop" "Reported: pip check: still broken from before the hop: esm 3.2.1.post1 requires torchtext, which is not installed." "${log}"
+  expect_missing "no sibling was installed" "pip install" "$(file_text "${FAKE_ROOT}/pip.log")"
+}
+
+scenario_node_sync_uninstalls_what_the_lock_does_not_name() {
+  local node="${W}/node-venv" want moved
+  # The compute node's environment: a real interpreter, the stand-in pip, a torch that sees a card.
+  python3 -m venv --without-pip "${node}" || { bad "python3 -m venv makes the node's environment"; return; }
+  cp "${W}/tree/.venv/bin/pip" "${node}/bin/pip"
+  SITE="$(printf '%s\n' "${node}"/lib/python3*/site-packages)"
+  mkdir -p "${SITE}/torch" "${W}/node-logs"
+  printf '__version__ = "2.11.0+cu128"\n\n\nclass version:\n    cuda = "12.8"\n\n\nclass cuda:\n    @staticmethod\n    def is_available():\n        return True\n' \
+    > "${SITE}/torch/__init__.py"
+  install_sibling protea-method "${METHOD_ONE}"
+  install_sibling protea-contracts "${CONTRACTS_ONE}"
+  install_sibling protea-runners "${RUNNERS_ONE}" "${RUNNERS_URL}"
+  install_from_index esm
+  printf 'esm\tesm 3.2.1.post1 requires torchtext, which is not installed.\nprotea-runners\tprotea-runners 0.0.1 requires wandb, which is not installed.\n' \
+    > "${FAKE_ROOT}/pip-check-problems"
+  # The declared commit carries the operation the sync imports to prove a revision.
+  mkdir -p "${W}/build/protea/core/operations"
+  touch "${W}/build/protea/core/__init__.py" "${W}/build/protea/core/operations/__init__.py" \
+    "${W}/build/protea/core/operations/predict_go_terms.py"
+  want="$(commit_develop 3600 'The operation the compute node imports')"
+  declare_in_farm "${want}"
+  run_node_sync PROTEA_SYNC_DRYRUN=1
+  expect_contains "the drift names what the lock does not" "node-venv:protea-runners ${RUNNERS_ONE:0:12}->uninstalled" "${OUT}"
+  expect_contains "a dry run says what it would uninstall" "would uninstall from ${node}, as the lock does not name them: protea-runners at ${RUNNERS_ONE:0:12}" "${OUT}"
+  expect_eq "and uninstalls nothing" "${RUNNERS_ONE}" "$(installed_commit_of protea-runners)"
+  run_node_sync
+  expect_eq "the node syncs" "synced ${want} no-running-workers" "$(file_text "${W}/node-logs/node-sync.state")"
+  expect_eq "what the lock does not name is gone" "" "$(installed_commit_of protea-runners)"
+  expect_eq "a sibling staying is where it was" "${METHOD_ONE}" "$(installed_commit_of protea-method)"
+  expect_file "a package from an index stays" "${SITE}/esm-1.0.dist-info"
+  expect_contains "pip check says what the uninstall mended" "pip check no longer finds in ${node}: protea-runners 0.0.1 requires wandb" "${OUT}"
+  expect_contains "and what was broken before" "pip check still finds in ${node}, as before the sync: esm 3.2.1.post1 requires torchtext" "${OUT}"
+  # A requirement the sync breaks leaves the workers down.
+  write_lock "${W}/build/poetry.lock" "${METHOD_TWO}" "${CONTRACTS_ONE}" 2.0.0
+  moved="$(commit_develop 1800 'protea-method moves to a commit with a requirement nobody installed')"
+  declare_in_farm "${moved}"
+  printf 'protea-method@%s\tprotea-method 0.0.0 requires foo, which is not installed.\n' "${METHOD_TWO}" \
+    >> "${FAKE_ROOT}/pip-check-problems"
+  run_node_sync
+  expect_eq "a requirement the sync broke fails its verification" "failed verification ${moved}" "$(file_text "${W}/node-logs/node-sync.state")"
+  expect_contains "and says which" "pip check finds what the sync broke in ${node}: protea-method 0.0.0 requires foo" "${OUT}"
 }
 
 scenario_data_migration_stops() {
@@ -598,15 +789,17 @@ scenario_baseline_dump() {
 ALL=(
   in_sync paused young dry_run_acts_on_nothing web_only_deploy jobs_hold_a_runtime_hop
   unacknowledged_messages checks_pending_and_red infrastructure_stops_until_approved
-  non_git_package_stops data_migration_stops large_table_stops schema_migration_deploys
+  non_git_package_stops git_package_leaving_the_lock pip_check_problem_the_hop_brings_rolls_back
+  leftover_from_an_earlier_hop data_migration_stops large_table_stops schema_migration_deploys
   failed_migration_rolls_back failed_health_downgrades declaration_that_does_not_merge
   dump_that_does_not_verify disk_and_dirty_tree declaration_disagrees interrupted_deploy_holds
   lock_is_respected worker_on_the_wrong_revision dry_run_of_a_migrating_hop
-  baseline_dump
+  baseline_dump node_sync_uninstalls_what_the_lock_does_not_name
 )
 (( $# > 0 )) && ALL=("$@")
 
 if bash -n "${FOLLOWER}"; then ok "the follower parses"; else bad "the follower parses"; fi
+if bash -n "${NODE_SYNC}"; then ok "the compute node's sync parses"; else bad "the compute node's sync parses"; fi
 for SCENARIO in "${ALL[@]}"; do
   printf '## %s\n' "${SCENARIO}"
   new_world

@@ -30,6 +30,14 @@
 # environment beside the 3.14 one, and only the 3.14 one followed the lockfile;
 # the other was brought up to date by hand after a deploy, or not at all.
 #
+# AND NOTHING THE LOCK NO LONGER NAMES. A package installed from git that the
+# declared commit's lock does not name is uninstalled once the siblings match,
+# so each environment holds what the lock holds. Before, such a package stayed
+# for ever: the lock that moved protea-contracts to 2.0.0 dropped
+# protea-runners and protea-reranker-lab, and both would have stayed installed,
+# still pinning protea-contracts at its 1.8.0 commit. pip check then asks
+# whether the sync broke a requirement.
+#
 # Nothing here is best effort. Every step that changes the node is gated on the
 # exit status of the check in front of it, and a check that cannot run is a
 # refusal, never an assumption.
@@ -203,11 +211,41 @@ except Exception:
 PYEOF
 }
 
+# left_the_lock VENV: "name commit url" for every distribution VENV installed
+# from git that the declared commit's lock names nowhere, under any source. A
+# distribution not installed from git is never listed: nothing here runs a
+# resolver, so nothing here removes what one installed.
+left_the_lock() {
+  "$1/bin/python" -I - "${SLOT}" "${WANT_COORD}" <<'PYEOF'
+import json, re, subprocess, sys, tomllib
+from importlib import metadata
+slot, sha = sys.argv[1], sys.argv[2]
+raw = subprocess.run(["git", "-C", slot, "show", f"{sha}:poetry.lock"],
+                     capture_output=True, check=True).stdout
+def normalise(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+named = {normalise(pkg["name"]) for pkg in tomllib.loads(raw.decode())["package"]}
+seen = set()
+for dist in metadata.distributions():
+    name = normalise(dist.metadata.get("Name") or "")
+    if not name or name in named or name in seen:
+        continue
+    try:
+        direct = json.loads(dist.read_text("direct_url.json") or "{}")
+        commit, url = direct["vcs_info"]["commit_id"], direct["url"]
+    except (ValueError, KeyError, TypeError):
+        continue
+    seen.add(name)
+    print(name, commit, url)
+PYEOF
+}
+
 for v in "${VENVS[@]}"; do
   [[ -x "${v}/bin/python" ]] || refuse "the environment ${v} of ${VENV_USERS[${v}]}has no interpreter"
 done
 
 DRIFT=()
+declare -A LEAVING=()
 [[ "${HAVE_COORD}" == "${WANT_COORD}" ]] || DRIFT+=("coordinator ${HAVE_COORD:0:12}->${WANT_COORD:0:12}")
 for v in "${VENVS[@]}"; do
   while read -r name want url; do
@@ -215,6 +253,12 @@ for v in "${VENVS[@]}"; do
     got="$(installed_sha "${v}" "${name}")"
     [[ "${got}" == "${want}" ]] || DRIFT+=("$(basename "${v}"):${name} ${got:0:12}->${want:0:12}")
   done <<< "${LOCKED}"
+  LEAVING["${v}"]="$(left_the_lock "${v}")" \
+    || refuse "cannot list what ${v} installed from git against the lockfile at ${WANT_COORD:0:12}"
+  while read -r name commit url; do
+    [[ -n "${name}" ]] || continue
+    DRIFT+=("$(basename "${v}"):${name} ${commit:0:12}->uninstalled")
+  done <<< "${LEAVING[${v}]}"
 done
 
 if (( ${#DRIFT[@]} == 0 )); then
@@ -342,10 +386,39 @@ fi
 # be rehearsed on a live node without acting on it.
 if [[ "${DRYRUN}" == "1" ]]; then
   say "DRY RUN, would stop ${ACTIVE_UNITS[*]:-no running worker}, check out ${WANT_COORD:0:12}, sync $(for v in "${VENVS[@]}"; do printf '%s (%s, for %s) ' "${v}" "$(installer_of "${v}")" "${VENV_USERS[${v}]% }"; done)and start the same units again"
+  for v in "${VENVS[@]}"; do
+    [[ -z "${LEAVING[${v}]}" ]] \
+      || say "DRY RUN, would uninstall from ${v}, as the lock does not name them: $(awk '{printf "%s%s at %s", s, $1, substr($2, 1, 12); s=", "}' <<< "${LEAVING[${v}]}")"
+  done
+  say "DRY RUN, would then run pip check in each environment; a problem it did not find before the sync leaves the workers DOWN"
   stopped="$(printf '%s\n' "${SLOT_UNITS[@]}" | grep -vxF -f <(printf '%s\n' "${ACTIVE_UNITS[@]}") || true)"
   [[ -z "${stopped}" ]] || say "DRY RUN, would leave stopped: $(echo ${stopped})"
   exit 0
 fi
+
+# environment_problems VENV: what pip check (uv pip check, in an environment
+# without pip) finds broken in VENV, one problem a line, sorted, without the
+# lines that say nothing is broken or count and time the check. A problem is an
+# answer, not a failure: the sync compares the problems before and after it.
+environment_problems() {
+  { if [[ "$(installer_of "$1")" == pip ]]; then
+      "$1/bin/pip" check 2>&1
+    else
+      "${UV}" pip check --python "$1/bin/python" 2>&1
+    fi || true; } \
+    | grep -avE '^(No broken requirements found\.|All installed packages are compatible|Using Python |Checked [0-9]+ packages? in |Found [0-9]+ incompatibilit)' \
+    | LC_ALL=C sort -u || true
+}
+# new_lines BEFORE AFTER: the lines of AFTER that BEFORE does not hold.
+new_lines() { awk 'NR == FNR {seen[$0] = 1; next} NF && !seen[$0]' <(printf '%s\n' "$1") <(printf '%s\n' "$2"); }
+# one_line TEXT: the lines of TEXT joined by "; ", for one journal line.
+one_line() { awk 'NF {printf "%s%s", s, $0; s = "; "} END {print ""}' <<< "$1"; }
+# Every environment can fail pip check before the sync touches it: on
+# 2026-12-11 the 3.14 one did, because esm 3.2.1.post1 requires a torchtext
+# nobody installed. Mending that takes a resolver run, which is not the sync's
+# call, so only a problem the sync brings leaves the workers down.
+declare -A PROBLEMS_BEFORE=()
+for v in "${VENVS[@]}"; do PROBLEMS_BEFORE["${v}"]="$(environment_problems "${v}")"; done
 
 # What each environment's torch is before anything moves. --no-deps should leave
 # it alone; the check after the installs proves it did.
@@ -388,6 +461,15 @@ for v in "${VENVS[@]}"; do
         --reinstall-package "${name}" "${name} @ git+${url}@${want}"
     fi || { echo "failed install ${name} ${want}" > "${STATE}"; refuse "installing ${name} into ${v} failed; workers left DOWN rather than running a half synced node"; }
   done <<< "${LOCKED}"
+  while read -r name commit url; do
+    [[ -n "${name}" ]] || continue
+    say "uninstalling ${name} (from git at ${commit:0:12}) from ${v} with ${how}: the lock of ${WANT_COORD:0:12} does not name it"
+    if [[ "${how}" == pip ]]; then
+      "${v}/bin/pip" uninstall --quiet --yes "${name}"
+    else
+      "${UV}" pip uninstall --quiet --python "${v}/bin/python" "${name}"
+    fi || { echo "failed uninstall ${name} ${commit}" > "${STATE}"; refuse "uninstalling ${name} from ${v} failed; workers left DOWN rather than running a half synced node"; }
+  done <<< "${LEAVING[${v}]}"
 done
 
 # --- prove it before letting the workers consume ------------------------------
@@ -398,6 +480,18 @@ for v in "${VENVS[@]}"; do
     got="$(installed_sha "${v}" "${name}")"
     [[ "${got}" == "${want}" ]] || { say "STILL WRONG after install in ${v}: ${name} ${got:0:12} != ${want:0:12}"; BAD=1; }
   done <<< "${LOCKED}"
+  if ! left="$(left_the_lock "${v}")"; then
+    say "cannot list what ${v} installed from git after the sync"; BAD=1
+  elif [[ -n "${left}" ]]; then
+    say "STILL INSTALLED after uninstalling in ${v}: $(one_line "${left}")"; BAD=1
+  fi
+  problems="$(environment_problems "${v}")"
+  broken="$(new_lines "${PROBLEMS_BEFORE[${v}]}" "${problems}")"
+  [[ -z "${broken}" ]] || { say "pip check finds what the sync broke in ${v}: $(one_line "${broken}")"; BAD=1; }
+  mended="$(new_lines "${problems}" "${PROBLEMS_BEFORE[${v}]}")"
+  [[ -z "${mended}" ]] || say "pip check no longer finds in ${v}: $(one_line "${mended}")"
+  kept="$(new_lines "${broken}" "${problems}")"
+  [[ -z "${kept}" ]] || say "pip check still finds in ${v}, as before the sync: $(one_line "${kept}")"
   after="$(torch_identity "${v}")"
   [[ "${after}" == "${TORCH_BEFORE[${v}]}" ]] \
     || { say "torch changed in ${v}: ${TORCH_BEFORE[${v}]} became ${after}"; BAD=1; }

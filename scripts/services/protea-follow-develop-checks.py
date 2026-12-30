@@ -13,6 +13,8 @@ Subcommands (each prints TSV lines; see its function for the exact columns):
 
   lock-diff OLD_LOCK NEW_LOCK        which git siblings move, which other packages move
   installed SITE_PACKAGES            the commit of every package installed from git
+  left-the-lock SITE_PACKAGES LOCK   the packages installed from git that LOCK does not name
+  pip-check BEFORE AFTER             which problems two pip check outputs share, gain or lose
   migrations ...                     what ``alembic upgrade head`` would run, and its risks
   required-checks BRANCH_JSON        the checks a protected branch requires
   check-runs REQUIRED RUNS_JSON      whether one commit's check runs satisfy them
@@ -173,6 +175,10 @@ def read_lock(path: Path) -> dict[str, LockedPackage]:
     return packages
 
 
+#: What a stop about a package that does not come from git adds to its reason.
+NOT_FROM_GIT = "in poetry.lock, and it does not come from git"
+
+
 def lock_diff(old_path: Path, new_path: Path) -> list[str]:
     """``sibling NAME OLD NEW URL`` for every git package of the new lock, and
     ``stop NAME WHY`` for every other package that moved.
@@ -181,6 +187,11 @@ def lock_diff(old_path: Path, new_path: Path) -> list[str]:
     because it is pinned by commit and its version string proves nothing. Any
     other package moving means a resolver run, which can replace the hand
     pinned CUDA build of torch: that is the author's call, not a poll's.
+
+    WHY is the whole reason, written after the package's name. Only this
+    function knows where the package comes from, so only it says so: a reason
+    the follower completed itself once told the author that a git package
+    leaving the lock "does not come from git".
     """
     old, new = read_lock(old_path), read_lock(new_path)
     lines: list[str] = []
@@ -188,29 +199,30 @@ def lock_diff(old_path: Path, new_path: Path) -> list[str]:
         before, after = old.get(key), new.get(key)
         if after is not None and after.kind == "git":
             if before is not None and before.kind != "git":
-                lines.append(f"stop\t{after.name}\tchanges from {before.kind} to git")
+                lines.append(f"stop\t{after.name}\tchanges from {before.kind} to git in poetry.lock")
             if not re.fullmatch(r"[0-9a-f]{40}", after.commit):
-                lines.append(f"stop\t{after.name}\tthe lock pins no 40 character commit")
+                lines.append(f"stop\t{after.name}\thas no 40 character commit in poetry.lock")
                 continue
             was = before.commit if before is not None and before.kind == "git" else "-"
             lines.append(f"sibling\t{after.name}\t{was}\t{after.commit}\t{after.url}")
             continue
         if before is not None and before.kind == "git" and after is None:
-            lines.append(f"stop\t{before.name}\tleaves the lock")
+            lines.append(f"stop\t{before.name}\tleaves poetry.lock; it came from git, so the deploy uninstalls it")
             continue
         if before == after:
             continue
         if before is None:
             assert after is not None
-            lines.append(f"stop\t{after.name}\tenters the lock at {after.version}")
+            lines.append(f"stop\t{after.name}\tenters the lock at {after.version} {NOT_FROM_GIT}")
         elif after is None:
-            lines.append(f"stop\t{before.name}\tleaves the lock (was {before.version})")
+            lines.append(f"stop\t{before.name}\tleaves the lock (was {before.version}) {NOT_FROM_GIT}")
         elif before.version != after.version:
-            lines.append(f"stop\t{after.name}\tmoves {before.version} -> {after.version}")
+            lines.append(f"stop\t{after.name}\tmoves {before.version} -> {after.version} {NOT_FROM_GIT}")
         elif (before.kind, before.url) != (after.kind, after.url):
-            lines.append(f"stop\t{after.name}\tchanges source to {after.kind} {after.url}".rstrip())
+            source = f"{after.kind} {after.url}".rstrip()
+            lines.append(f"stop\t{after.name}\tchanges source to {source} {NOT_FROM_GIT}")
         else:
-            lines.append(f"stop\t{after.name}\tkeeps {after.version} but its files changed")
+            lines.append(f"stop\t{after.name}\tkeeps {after.version} but its files changed {NOT_FROM_GIT}")
     return lines
 
 
@@ -219,19 +231,30 @@ def lock_diff(old_path: Path, new_path: Path) -> list[str]:
 # --------------------------------------------------------------------------
 
 
-def installed_from_git(site_packages: Path) -> list[str]:
-    """``NAME COMMIT`` for every distribution whose direct_url.json names a commit.
+@dataclass(frozen=True)
+class GitInstall:
+    """A distribution installed from git: its normalised name, the commit it
+    was built from, and the repository, which together reinstall it exactly."""
+
+    name: str
+    commit: str
+    url: str
+
+
+def git_installs(site_packages: Path) -> list[GitInstall]:
+    """Every distribution whose direct_url.json names a commit.
 
     The version string cannot be trusted for these: protea-method stayed at
     0.3.1 across two different commits. direct_url.json is the only witness.
     """
-    lines: list[str] = []
+    installs: list[GitInstall] = []
     for info in sorted(site_packages.glob("*.dist-info")):
         direct = info / "direct_url.json"
         if not direct.is_file():
             continue
         try:
-            commit = json.loads(direct.read_text(encoding="utf-8"))["vcs_info"]["commit_id"]
+            document = json.loads(direct.read_text(encoding="utf-8"))
+            commit, url = document["vcs_info"]["commit_id"], str(document.get("url") or "")
         except (ValueError, KeyError, TypeError):
             continue
         name = info.name.rsplit("-", 1)[0]
@@ -243,7 +266,66 @@ def installed_from_git(site_packages: Path) -> list[str]:
                     break
                 if not line.strip():
                     break
-        lines.append(f"{normalise_name(name)}\t{commit}")
+        installs.append(GitInstall(normalise_name(name), commit, url))
+    return installs
+
+
+def installed_from_git(site_packages: Path) -> list[str]:
+    """``NAME COMMIT`` for every distribution installed from git."""
+    return [f"{install.name}\t{install.commit}" for install in git_installs(site_packages)]
+
+
+def left_the_lock(site_packages: Path, lock_path: Path) -> list[str]:
+    """``NAME COMMIT URL`` for every distribution installed from git that the
+    lock names nowhere, under any source.
+
+    These are what a deploy uninstalls once the siblings match the lock, so the
+    environment holds what the lock holds: a package the hop takes out of the
+    lock, and one an earlier hop left behind before the follower uninstalled
+    anything. Left installed, such a package keeps requirements nobody checks
+    any more: protea-runners and protea-reranker-lab still pin protea-contracts
+    at the 1.8.0 commit that 2.0.0 replaced. COMMIT and URL are what a rollback
+    reinstalls, so a record without a URL is never listed. Nor is a
+    distribution not installed from git: the follower does not run a resolver,
+    so it does not remove what one installed.
+    """
+    named = set(read_lock(lock_path))
+    return [
+        f"{install.name}\t{install.commit}\t{install.url}"
+        for install in git_installs(site_packages)
+        if install.url and install.name not in named
+    ]
+
+
+# --------------------------------------------------------------------------
+# pip check
+# --------------------------------------------------------------------------
+
+#: What pip check prints when it finds nothing broken; every other line names a problem.
+PIP_CHECK_CLEAN = "No broken requirements found."
+
+
+def pip_check_problems(text: str) -> list[str]:
+    """The problems a ``pip check`` output names, one per line, in order."""
+    lines = (line.strip() for line in text.splitlines())
+    return list(dict.fromkeys(line for line in lines if line and line != PIP_CHECK_CLEAN))
+
+
+def compare_pip_checks(before: str, after: str) -> list[str]:
+    """``new PROBLEM`` for what pip check finds after a change and did not find
+    before it, ``kept PROBLEM`` for what it found both times, and ``gone
+    PROBLEM`` for what the change mended.
+
+    A deploy fails on a new problem only. An environment can fail pip check
+    before the follower touches it: on 2026-12-11 the compute node's Python 3.14
+    environment did, because esm 3.2.1.post1 requires a torchtext nobody
+    installed. Mending that takes a resolver run, which is the author's call,
+    so a problem that was already there is reported and does not undo a hop.
+    """
+    old, new = pip_check_problems(before), pip_check_problems(after)
+    lines = [f"new\t{problem}" for problem in new if problem not in old]
+    lines += [f"kept\t{problem}" for problem in new if problem in old]
+    lines += [f"gone\t{problem}" for problem in old if problem not in new]
     return lines
 
 
@@ -836,6 +918,14 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("installed")
     p.add_argument("site_packages", type=Path)
 
+    p = sub.add_parser("left-the-lock")
+    p.add_argument("site_packages", type=Path)
+    p.add_argument("lock", type=Path)
+
+    p = sub.add_parser("pip-check")
+    p.add_argument("before", type=Path)
+    p.add_argument("after", type=Path)
+
     p = sub.add_parser("migrations")
     p.add_argument("--versions", type=Path, required=True)
     p.add_argument("--current", default="", help="comma separated revisions from alembic_version")
@@ -877,10 +967,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "lock-diff":
             _print(lock_diff(args.old, args.new))
-        elif args.command == "installed":
+        elif args.command in ("installed", "left-the-lock"):
             if not args.site_packages.is_dir():
                 raise AuditError(f"{args.site_packages} is not a directory")
-            _print(installed_from_git(args.site_packages))
+            if args.command == "installed":
+                _print(installed_from_git(args.site_packages))
+            else:
+                _print(left_the_lock(args.site_packages, args.lock))
+        elif args.command == "pip-check":
+            before, after = (path.read_text(encoding="utf-8", errors="replace") for path in (args.before, args.after))
+            _print(compare_pip_checks(before, after))
         elif args.command == "migrations":
             current = [r for r in args.current.split(",") if r]
             changed = [c for c in args.changed.split(",") if c]

@@ -32,8 +32,10 @@
 #   1. a catalog dump when the hop carries migrations, read back and recorded;
 #   2. the watchdog paused, the door and the API stopped so nothing new arrives,
 #      the gates asked again, then the workers stopped;
-#   3. the tree checked out at the new commit (a dirty tree is refused) and each
-#      moved sibling reinstalled with --no-deps, then all of them verified;
+#   3. the tree checked out at the new commit (a dirty tree is refused), each
+#      moved sibling reinstalled with --no-deps and all of them verified, then
+#      every package installed from git that the new lock does not name
+#      uninstalled, and pip check asked whether the hop broke a requirement;
 #   4. alembic upgrade head under a lock_timeout, then current must equal head;
 #   5. the API and the door started and asked, on /health, which code they run;
 #   6. the documentation rebuilt; the frontend rebuilt when web files changed;
@@ -270,6 +272,10 @@ torch_identity() {
 pip_install() {  # pip_install NAME URL COMMIT
   "${TREE}/.venv/bin/pip" install --quiet --no-deps --force-reinstall "$1 @ git+$2@$3"
 }
+pip_uninstall() { "${TREE}/.venv/bin/pip" uninstall --quiet --yes "$1"; }
+# pip check exits 1 when it finds a problem. That is its answer, not a failure:
+# the caller compares what it finds before a change and after it.
+pip_check() { "${TREE}/.venv/bin/pip" check 2>&1 || true; }
 
 alembic_in_tree() { ( cd "${TREE}" && PGOPTIONS="-c lock_timeout=${LOCK_TIMEOUT}" "${TREE}/.venv/bin/alembic" "$@" ); }
 alembic_revisions() {  # alembic_revisions current|heads -> comma separated, sorted
@@ -544,9 +550,24 @@ while IFS=$'\t' read -r kind name a b url; do
     sibling)
       SIBLING_NAMES+=("${name}"); SIBLING_WAS+=("${a}"); SIBLING_WANT+=("${b}"); SIBLING_URLS+=("${url}")
       [[ "${a}" == "${b}" ]] || SIBLINGS_MOVED+=("${name} ${a:0:8} -> ${b:0:8}") ;;
-    stop) stop_for_author "${name} ${a} in poetry.lock, and it does not come from git" ;;
+    # The helper writes the whole reason: only it knows where the package comes from.
+    stop) stop_for_author "${name} ${a}" ;;
+    # A line this script cannot read may be a stop, so it is never skipped.
+    *) die_config "the lock comparison printed a line this follower does not read: ${kind} ${name}" ;;
   esac
 done < "${WORK}/lock-diff.tsv"
+
+# Every package installed from git that the target's lock names nowhere: those
+# the hop takes out of the lock, and any an earlier hop left behind. The
+# siblings step uninstalls them, so the environment holds what the lock holds.
+LEAVING_NAMES=(); LEAVING_COMMITS=(); LEAVING_URLS=()
+helper left-the-lock "$(site_packages)" "${WORK}/lock.target" > "${WORK}/left-the-lock.tsv" \
+  || die_config "cannot list the packages installed from git: $(cat "${WORK}/left-the-lock.tsv")"
+while IFS=$'\t' read -r name commit url; do
+  LEAVING_NAMES+=("${name}"); LEAVING_COMMITS+=("${commit}"); LEAVING_URLS+=("${url}")
+done < "${WORK}/left-the-lock.tsv"
+# Taking a package away changes what the API and the workers import, as a moved file does.
+(( ${#LEAVING_NAMES[@]} == 0 )) || RUNTIME=1
 
 # The migrations: what the database would run, read from the target's files
 # against the revision the database is at.
@@ -689,9 +710,10 @@ DOOR_WAS_ACTIVE=0
 [[ "$(unit_state "${WATCHDOG_TIMER}")" == active ]] && WATCHDOG_WAS_ACTIVE=1
 
 summary() {
-  printf 'hop %s -> %s: %s commits, %s pull requests; runtime %s, web files %s, migrations %s, siblings moving %s\n' \
+  printf 'hop %s -> %s: %s commits, %s pull requests; runtime %s, web files %s, migrations %s, siblings moving %s, git packages leaving %s\n' \
     "${HAVE:0:12}" "${TARGET:0:12}" "${COMMITS}" "${#PRS[@]}" \
-    "$( (( RUNTIME )) && echo changes || echo unchanged)" "${WEB_FILES}" "${#PENDING[@]}" "${#SIBLINGS_MOVED[@]}"
+    "$( (( RUNTIME )) && echo changes || echo unchanged)" "${WEB_FILES}" "${#PENDING[@]}" "${#SIBLINGS_MOVED[@]}" \
+    "${#LEAVING_NAMES[@]}"
 }
 
 APPROVED_STOPS=0
@@ -844,12 +866,25 @@ rollback() {
     pip_install "${SIBLING_NAMES[$i]}" "${SIBLING_URLS[$i]}" "${SIBLING_WAS[$i]}" \
       || problem="${problem:+${problem}; }reinstalling ${SIBLING_NAMES[$i]} at ${SIBLING_WAS[$i]:0:12} failed"
   done
+  # What the siblings step uninstalled comes back at the commit it was built
+  # from: the old commit may still import it.
+  for i in "${!LEAVING_NAMES[@]}"; do
+    got="$(installed_commit "${LEAVING_NAMES[$i]}")"
+    [[ "${got}" == "${LEAVING_COMMITS[$i]}" ]] && continue
+    pip_install "${LEAVING_NAMES[$i]}" "${LEAVING_URLS[$i]}" "${LEAVING_COMMITS[$i]}" \
+      || problem="${problem:+${problem}; }reinstalling ${LEAVING_NAMES[$i]} at ${LEAVING_COMMITS[$i]:0:12} failed"
+  done
   read_installed || true
   for i in "${!SIBLING_NAMES[@]}"; do
     [[ "${SIBLING_WAS[$i]}" != - ]] || continue
     got="$(installed_commit "${SIBLING_NAMES[$i]}")"
     [[ "${got}" == "${SIBLING_WAS[$i]}" ]] \
       || problem="${problem:+${problem}; }${SIBLING_NAMES[$i]} is at ${got:-nothing}, not ${SIBLING_WAS[$i]:0:12}"
+  done
+  for i in "${!LEAVING_NAMES[@]}"; do
+    got="$(installed_commit "${LEAVING_NAMES[$i]}")"
+    [[ "${got}" == "${LEAVING_COMMITS[$i]}" ]] \
+      || problem="${problem:+${problem}; }${LEAVING_NAMES[$i]} is at ${got:-nothing}, not ${LEAVING_COMMITS[$i]:0:12}"
   done
   got=""
   # shellcheck disable=SC2046
@@ -986,21 +1021,50 @@ step_checkout() {
   log "the tree is at ${TARGET:0:12}"
 }
 
+# packages_to_change: how many packages the siblings step installs or
+# uninstalls, against the installed.tsv read last.
+packages_to_change() {
+  local i count=${#LEAVING_NAMES[@]}
+  for i in "${!SIBLING_NAMES[@]}"; do
+    [[ "$(installed_commit "${SIBLING_NAMES[$i]}")" == "${SIBLING_WANT[$i]}" ]] || count=$(( count + 1 ))
+  done
+  printf '%s\n' "${count}"
+}
+
+# problems_of KIND: the problems of that kind in the last pip check comparison,
+# joined, each without the full stop pip ends it with.
+problems_of() {
+  awk -F'\t' -v k="$1" '$1 == k {sub(/\.$/, "", $2); printf "%s%s", s, $2; s = "; "} END {if (s != "") print ""}' \
+    "${WORK}/pip-check.tsv"
+}
+
 step_siblings() {
-  local i got torch_before
+  local i got torch_before changing now broken
   if dry; then
     read_installed || true
+    changing="$(packages_to_change)"
     for i in "${!SIBLING_NAMES[@]}"; do
       got="$(installed_commit "${SIBLING_NAMES[$i]}")"
       [[ "${got}" == "${SIBLING_WANT[$i]}" ]] && continue
       plan "pip install --no-deps --force-reinstall '${SIBLING_NAMES[$i]} @ git+${SIBLING_URLS[$i]}@${SIBLING_WANT[$i]}' (installed: ${got:-nothing})"
     done
     plan "verify all ${#SIBLING_NAMES[@]} siblings by their direct_url.json, and that torch ($(torch_identity)) did not move"
+    for i in "${!LEAVING_NAMES[@]}"; do
+      plan "pip uninstall ${LEAVING_NAMES[$i]}: installed from git at ${LEAVING_COMMITS[$i]:0:12}, and the lock of ${TARGET:0:12} does not name it; then verify it is gone"
+    done
+    if (( changing > 0 )); then
+      pip_check > "${WORK}/pip-check.after"
+      helper pip-check /dev/null "${WORK}/pip-check.after" > "${WORK}/pip-check.tsv" || true
+      now="$(problems_of new)"
+      plan "pip check before and after these changes; a problem only the second finds rolls the hop back (it finds now: ${now:-no problem})"
+    fi
     return 0
   fi
   mark_progress siblings
   torch_before="$(torch_identity)"
   read_installed || rollback "cannot read the installed siblings"
+  changing="$(packages_to_change)"
+  (( changing == 0 )) || pip_check > "${WORK}/pip-check.before"
   for i in "${!SIBLING_NAMES[@]}"; do
     got="$(installed_commit "${SIBLING_NAMES[$i]}")"
     [[ "${got}" == "${SIBLING_WANT[$i]}" ]] && continue
@@ -1014,9 +1078,29 @@ step_siblings() {
     [[ "${got}" == "${SIBLING_WANT[$i]}" ]] \
       || rollback "${SIBLING_NAMES[$i]} is at ${got:-nothing} after installing, not ${SIBLING_WANT[$i]:0:12}"
   done
+  for i in "${!LEAVING_NAMES[@]}"; do
+    log "uninstalling ${LEAVING_NAMES[$i]} ${LEAVING_COMMITS[$i]:0:12}: the lock of ${TARGET:0:12} does not name it"
+    pip_uninstall "${LEAVING_NAMES[$i]}" || rollback "uninstalling ${LEAVING_NAMES[$i]} failed"
+  done
+  if (( ${#LEAVING_NAMES[@]} > 0 )); then
+    read_installed || rollback "cannot read the installed packages after uninstalling"
+    for i in "${!LEAVING_NAMES[@]}"; do
+      got="$(installed_commit "${LEAVING_NAMES[$i]}")"
+      [[ -z "${got}" ]] || rollback "${LEAVING_NAMES[$i]} is still installed, at ${got:0:12}, after uninstalling it"
+    done
+  fi
+  if (( changing > 0 )); then
+    pip_check > "${WORK}/pip-check.after"
+    helper pip-check "${WORK}/pip-check.before" "${WORK}/pip-check.after" > "${WORK}/pip-check.tsv" \
+      || rollback "cannot compare what pip check found before and after: $(cut -f2- "${WORK}/pip-check.tsv")"
+    broken="$(problems_of new)"
+    [[ -z "${broken}" ]] || rollback "pip check finds what the hop broke: ${broken}"
+    [[ -z "$(problems_of gone)" ]] || log "pip check no longer finds: $(problems_of gone)"
+    [[ -z "$(problems_of kept)" ]] || SOFT+=("pip check: still broken from before the hop: $(problems_of kept)")
+  fi
   [[ "$(torch_identity)" == "${torch_before}" ]] \
     || rollback "torch moved from ${torch_before} to $(torch_identity) while installing the siblings"
-  log "all ${#SIBLING_NAMES[@]} siblings match the lock of ${TARGET:0:12}"
+  log "all ${#SIBLING_NAMES[@]} siblings match the lock of ${TARGET:0:12}$( (( ${#LEAVING_NAMES[@]} == 0 )) || echo ", and the ${#LEAVING_NAMES[@]} packages from git it does not name are uninstalled")"
 }
 
 step_migrate() {
@@ -1121,9 +1205,11 @@ step_frontend() {
 # The backticks below are Markdown for the pull request body, not shell.
 # shellcheck disable=SC2016
 compose_declaration() {
-  local numbers moved line lines=()
+  local numbers moved uninstalled i line lines=() leaving=()
   numbers="$(for pr in "${PRS[@]}"; do printf '#%s\n' "${pr%%$'\t'*}"; done | paste -sd' ' -)"
   moved="$(joined ', ' "${SIBLINGS_MOVED[@]}")"
+  for i in "${!LEAVING_NAMES[@]}"; do leaving+=("${LEAVING_NAMES[$i]} ${LEAVING_COMMITS[$i]:0:8}"); done
+  uninstalled="$(joined ', ' "${leaving[@]}")"
   lines+=("$(date '+%Y-%m-%d %H:%M %Z'), the develop follower: ${HAVE:0:12} -> ${TARGET:0:12}.")
   lines+=("Pull requests: ${numbers:-none}.")
   if (( MIGRATING )); then
@@ -1132,6 +1218,7 @@ compose_declaration() {
     lines+=("Migrations applied: none.")
   fi
   lines+=("Siblings moved: ${moved:-none}.")
+  [[ -z "${uninstalled}" ]] || lines+=("Uninstalled, as the lock does not name them: ${uninstalled}.")
   (( APPROVED_STOPS == 0 )) || lines+=("Stops approved by the author: $(joined '; ' "${STOPS[@]}").")
   lines+=("Checked before this line moved: the API$( (( DOOR_WAS_ACTIVE )) && echo ' and the door') answer on ${TARGET:0:12}, and alembic current equals head ${HEAD_REVISION}.")
   for line in "${lines[@]}"; do
@@ -1147,6 +1234,7 @@ compose_declaration() {
     printf '| Migrations | %s |\n' "$( (( MIGRATING )) && echo "${PENDING[*]}, alembic head \`${HEAD_REVISION}\`" || echo none)"
     (( MIGRATING == 0 )) || printf '| Catalog dump | `%s`, sha256 `%s` |\n' "$(basename "${DUMP_FILE}")" "${DUMP_SHA}"
     printf '| Siblings moved | %s |\n' "${moved:-none}"
+    [[ -z "${uninstalled}" ]] || printf '| Uninstalled, as the lock does not name them | %s |\n' "${uninstalled}"
     (( APPROVED_STOPS == 0 )) || printf '| Stops approved by the author | %s |\n' "$(joined '; ' "${STOPS[@]}")"
     printf '\nPull requests in this hop, each green on the required checks of `%s`:\n\n' "${BRANCH}"
     for pr in "${PRS[@]}"; do printf -- '- #%s %s\n' "${pr%%$'\t'*}" "${pr#*$'\t'}"; done
